@@ -31,15 +31,36 @@ const (
 // maxToolOutput bounds how much of the output of a failed tool is kept in an error message.
 const maxToolOutput = 4096
 
+// RunnerOptions adjusts how pg_dump and pg_restore are invoked. Zero values preserve the default
+// migration behavior.
+type RunnerOptions struct {
+	// ExcludeSchemas adds --exclude-schema=<name> to pg_dump (for example to skip gophant_meta on
+	// the source server during devsync).
+	ExcludeSchemas []string
+	// IncludeTables limits pg_dump to specific schema-qualified tables (--table=<name>), used when
+	// devsync runs with --table.
+	IncludeTables []string
+	// NoOwner passes --no-owner to pg_dump and pg_restore.
+	NoOwner bool
+	// NoPrivileges passes --no-privileges to pg_dump and pg_restore.
+	NoPrivileges bool
+}
+
 // Runner runs pg_dump and pg_restore against s1 and s3.
 type Runner struct {
 	cfg    *config.Config
 	logger *slog.Logger
+	opts   RunnerOptions
 }
 
 // NewRunner returns a runner configured from cfg.
 func NewRunner(cfg *config.Config, logger *slog.Logger) *Runner {
-	return &Runner{cfg: cfg, logger: logger}
+	return NewRunnerWithOptions(cfg, logger, RunnerOptions{})
+}
+
+// NewRunnerWithOptions returns a runner configured from cfg and opts.
+func NewRunnerWithOptions(cfg *config.Config, logger *slog.Logger, opts RunnerOptions) *Runner {
+	return &Runner{cfg: cfg, logger: logger, opts: opts}
 }
 
 // Dump writes a schema-only archive (custom format) of s1 to file. One archive serves both
@@ -82,6 +103,38 @@ func (r *Runner) RestorePreData(ctx context.Context, file string, existingSchema
 	return r.run(ctx, r.cfg.Tools.PgRestoreBin, args, env)
 }
 
+// RestorePreDataMissing restores only the pre-data entries from file that do not already exist in
+// existing (schemas, extensions, types, domains, sequences, tables, defaults, views, materialized
+// views and routines), in one transaction. When nothing is missing, pg_restore is skipped.
+func (r *Runner) RestorePreDataMissing(ctx context.Context, file string, existing *ExistingPreData) (int, error) {
+	var kept int
+	list, skipped, cleanup, err := r.restoreList(ctx, file, func(toc string) (string, []string) {
+		var filtered string
+		var sk []string
+		filtered, sk, kept = filterPreData(toc, existing)
+		return filtered, sk
+	})
+	if err != nil {
+		return 0, err
+	}
+	defer cleanup()
+	if kept == 0 {
+		r.logger.Debug("all pre-data objects already exist on target, skipping pre-data restore", "skipped", len(skipped))
+		return 0, nil
+	}
+
+	args, env, err := r.restoreArgs(file, PreData, 0)
+	if err != nil {
+		return 0, err
+	}
+	args = append([]string{"--use-list=" + list}, args...)
+	r.logger.Info("importing missing pre-data objects on target", "tool", r.cfg.Tools.PgRestoreBin, "restore", kept, "skipped", len(skipped))
+	if err := r.run(ctx, r.cfg.Tools.PgRestoreBin, args, env); err != nil {
+		return 0, err
+	}
+	return kept, nil
+}
+
 // RestorePostData creates the indexes, constraints and triggers on s3 with the given parallelism.
 //
 // When a previous attempt may have created some of them (a restart, a failed attempt), existing lists
@@ -94,7 +147,12 @@ func (r *Runner) RestorePostData(ctx context.Context, file string, jobs int, exi
 		return err
 	}
 	if existing != nil {
-		list, skipped, cleanup, err := r.restoreList(ctx, file, func(toc string) (string, []string) { return filterPostData(toc, existing) })
+		var kept int
+		list, skipped, cleanup, err := r.restoreList(ctx, file, func(toc string) (string, []string) {
+			filtered, sk := filterPostData(toc, existing)
+			kept = countActivePostData(filtered)
+			return filtered, sk
+		})
 		if err != nil {
 			return err
 		}
@@ -102,10 +160,94 @@ func (r *Runner) RestorePostData(ctx context.Context, file string, jobs int, exi
 		if len(skipped) > 0 {
 			r.logger.Info("post-data objects that already exist on s3 are not created again", "objects", len(skipped))
 		}
+		if kept == 0 {
+			r.logger.Debug("all post-data objects already exist on target, skipping post-data restore")
+			return nil
+		}
 		args = append([]string{"--use-list=" + list}, args...)
 	}
 	r.logger.Info("importing post-data on s3", "tool", r.cfg.Tools.PgRestoreBin, "jobs", jobs, "skip_existing", existing != nil)
 	return r.run(ctx, r.cfg.Tools.PgRestoreBin, args, env)
+}
+
+// ExistingPreData are the pre-data objects that a database already has.
+type ExistingPreData struct {
+	Schemas    map[string]bool
+	Extensions map[string]bool
+	Types      map[string]bool
+	Domains    map[string]bool
+	Sequences  map[string]bool
+	Tables     map[string]bool
+	Views      map[string]bool
+	MatViews   map[string]bool
+	Routines   map[string]bool
+}
+
+// LoadExistingPreData reads the pre-data object names currently present in the database behind q.
+func LoadExistingPreData(ctx context.Context, q pg.Querier) (*ExistingPreData, error) {
+	load := func(sql string) (map[string]bool, error) {
+		names, err := pg.QueryStrings(ctx, q, sql)
+		if err != nil {
+			return nil, err
+		}
+		set := make(map[string]bool, len(names))
+		for _, n := range names {
+			set[n] = true
+		}
+		return set, nil
+	}
+	var (
+		ex  ExistingPreData
+		err error
+	)
+	if ex.Schemas, err = load(`SELECT nspname FROM pg_namespace`); err != nil {
+		return nil, fmt.Errorf("list schemas on target: %w", err)
+	}
+	if ex.Extensions, err = load(`SELECT extname FROM pg_extension`); err != nil {
+		return nil, fmt.Errorf("list extensions on target: %w", err)
+	}
+	if ex.Types, err = load(`SELECT n.nspname || '.' || t.typname
+FROM pg_type t
+JOIN pg_namespace n ON n.oid = t.typnamespace
+WHERE t.typtype IN ('e', 'c', 'r', 'm', 'b')
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND NOT EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = t.typrelid AND c.relkind IN ('r', 'p', 'v', 'm', 'f'))`); err != nil {
+		return nil, fmt.Errorf("list types on target: %w", err)
+	}
+	if ex.Domains, err = load(`SELECT n.nspname || '.' || t.typname
+FROM pg_type t
+JOIN pg_namespace n ON n.oid = t.typnamespace
+WHERE t.typtype = 'd'
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')`); err != nil {
+		return nil, fmt.Errorf("list domains on target: %w", err)
+	}
+	if ex.Sequences, err = load(`SELECT n.nspname || '.' || c.relname
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind = 'S' AND n.nspname NOT IN ('pg_catalog', 'information_schema')`); err != nil {
+		return nil, fmt.Errorf("list sequences on target: %w", err)
+	}
+	if ex.Tables, err = load(`SELECT n.nspname || '.' || c.relname
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'p', 'f') AND n.nspname NOT IN ('pg_catalog', 'information_schema')`); err != nil {
+		return nil, fmt.Errorf("list tables on target: %w", err)
+	}
+	if ex.Views, err = load(`SELECT n.nspname || '.' || c.relname
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind = 'v' AND n.nspname NOT IN ('pg_catalog', 'information_schema')`); err != nil {
+		return nil, fmt.Errorf("list views on target: %w", err)
+	}
+	if ex.MatViews, err = load(`SELECT n.nspname || '.' || c.relname
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind = 'm' AND n.nspname NOT IN ('pg_catalog', 'information_schema')`); err != nil {
+		return nil, fmt.Errorf("list materialized views on target: %w", err)
+	}
+	if ex.Routines, err = load(`SELECT n.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')'
+FROM pg_proc p
+JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')`); err != nil {
+		return nil, fmt.Errorf("list routines on target: %w", err)
+	}
+	return &ex, nil
 }
 
 // ExistingObjects are the post-data objects that a database already has. Indexes are keyed by
@@ -223,6 +365,227 @@ func filterTOC(toc string, skip map[string]bool) (filtered string, skipped []str
 	return strings.Join(lines, "\n"), skipped
 }
 
+// tocBody returns the portion of a pg_restore --list line after "dumpId; tableOID objOID ", or ""
+// for comments and blank lines.
+func tocBody(line string) string {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || strings.HasPrefix(trimmed, ";") {
+		return ""
+	}
+	// Skip 3 space-separated tokens: dumpId;, tableOID, objOID.
+	rest := trimmed
+	for range 3 {
+		i := strings.IndexAny(rest, " \t")
+		if i < 0 {
+			return ""
+		}
+		rest = strings.TrimLeft(rest[i+1:], " \t")
+	}
+	return rest
+}
+
+// tocRoutineKey parses "<DESC> <schema> <name(args)> <owner>" from body and returns "schema.name(args)".
+func tocRoutineKey(body, desc string) (string, bool) {
+	prefix := desc + " "
+	if !strings.HasPrefix(body, prefix) {
+		return "", false
+	}
+	rest := strings.TrimLeft(body[len(prefix):], " \t")
+	sp := strings.IndexAny(rest, " \t")
+	if sp < 0 {
+		return "", false
+	}
+	schema := rest[:sp]
+	rest = strings.TrimLeft(rest[sp+1:], " \t")
+	closeParen := strings.LastIndexByte(rest, ')')
+	if closeParen < 0 {
+		return "", false
+	}
+	return schema + "." + rest[:closeParen+1], true
+}
+
+// isHeaderTOCEntry reports whether w starts with a pg_restore header pseudo-entry that does not
+// create a database object on its own.
+func isHeaderTOCEntry(w []string) bool {
+	if len(w) == 0 {
+		return false
+	}
+	switch w[0] {
+	case "ENCODING", "STDSTRINGS", "SEARCHPATH":
+		return true
+	}
+	return false
+}
+
+// isPostDataTOCEntry reports whether w starts with a post-data TOC entry description.
+// pg_restore --list prints all sections regardless of --section, so filters must distinguish
+// pre-data from post-data entries themselves.
+func isPostDataTOCEntry(w []string) bool {
+	if len(w) == 0 {
+		return false
+	}
+	switch {
+	case w[0] == "INDEX": // INDEX and INDEX ATTACH
+		return true
+	case w[0] == "CONSTRAINT":
+		return true
+	case w[0] == "FK" && len(w) >= 2 && w[1] == "CONSTRAINT":
+		return true
+	case w[0] == "TRIGGER", w[0] == "RULE", w[0] == "POLICY", w[0] == "STATISTICS":
+		return true
+	case w[0] == "ROW" && len(w) >= 2 && w[1] == "SECURITY":
+		return true
+	case w[0] == "MATERIALIZED" && len(w) >= 3 && w[1] == "VIEW" && w[2] == "DATA":
+		return true
+	}
+	return false
+}
+
+// countActivePostData counts remaining uncommented post-data entries in a filtered TOC list.
+func countActivePostData(toc string) int {
+	n := 0
+	for _, line := range strings.Split(toc, "\n") {
+		body := tocBody(line)
+		if body == "" {
+			continue
+		}
+		if isPostDataTOCEntry(strings.Fields(body)) {
+			n++
+		}
+	}
+	return n
+}
+
+// filterPreData comments out pre-data TOC entries for objects that already exist in ex, as well as
+// post-data entries (which pg_restore --list includes even when restoring --section=pre-data). It
+// returns the filtered TOC, the list of skipped pre-data keys, and the number of remaining active
+// pre-data entries.
+func filterPreData(toc string, ex *ExistingPreData) (filtered string, skipped []string, kept int) {
+	lines := strings.Split(toc, "\n")
+	for i, line := range lines {
+		body := tocBody(line)
+		if body == "" {
+			continue
+		}
+		w := strings.Fields(body)
+		if isHeaderTOCEntry(w) {
+			continue
+		}
+		if isPostDataTOCEntry(w) {
+			lines[i] = ";" + line
+			continue
+		}
+		if len(w) < 2 {
+			kept++
+			continue
+		}
+		var exists bool
+		var name string
+		switch {
+		case w[0] == "SCHEMA" && len(w) >= 3 && w[1] == "-":
+			name = w[2]
+			exists = ex != nil && ex.Schemas[name]
+		case w[0] == "EXTENSION" && len(w) >= 3 && w[1] == "-":
+			name = w[2]
+			exists = ex != nil && ex.Extensions[name]
+		case w[0] == "TYPE" && len(w) >= 3:
+			name = w[1] + "." + w[2]
+			exists = ex != nil && ex.Types[name]
+		case w[0] == "DOMAIN" && len(w) >= 3:
+			name = w[1] + "." + w[2]
+			exists = ex != nil && ex.Domains[name]
+		case w[0] == "SEQUENCE" && len(w) >= 5 && w[1] == "OWNED" && w[2] == "BY":
+			name = w[3] + "." + w[4]
+			exists = ex != nil && ex.Sequences[name]
+		case w[0] == "SEQUENCE" && len(w) >= 3:
+			name = w[1] + "." + w[2]
+			exists = ex != nil && ex.Sequences[name]
+		case w[0] == "TABLE" && len(w) >= 4 && w[1] == "ATTACH":
+			name = w[2] + "." + w[3]
+			exists = ex != nil && ex.Tables[name]
+		case w[0] == "TABLE" && len(w) >= 3:
+			name = w[1] + "." + w[2]
+			exists = ex != nil && ex.Tables[name]
+		case w[0] == "FOREIGN" && len(w) >= 4 && w[1] == "TABLE":
+			name = w[2] + "." + w[3]
+			exists = ex != nil && ex.Tables[name]
+		case w[0] == "DEFAULT" && len(w) >= 4:
+			name = w[1] + "." + w[2]
+			exists = ex != nil && ex.Tables[name]
+		case w[0] == "VIEW" && len(w) >= 3:
+			name = w[1] + "." + w[2]
+			exists = ex != nil && ex.Views[name]
+		case w[0] == "MATERIALIZED" && len(w) >= 4 && w[1] == "VIEW":
+			name = w[2] + "." + w[3]
+			exists = ex != nil && ex.MatViews[name]
+		case w[0] == "FUNCTION" || w[0] == "PROCEDURE" || w[0] == "AGGREGATE":
+			if k, ok := tocRoutineKey(body, w[0]); ok {
+				name = k
+				exists = ex != nil && ex.Routines[name]
+			}
+		case w[0] == "COMMENT" && len(w) >= 4:
+			name, exists = commentTargetExists(body, w, ex)
+		}
+		if exists {
+			lines[i] = ";" + line
+			skipped = append(skipped, name)
+		} else {
+			kept++
+		}
+	}
+	return strings.Join(lines, "\n"), skipped, kept
+}
+
+func commentTargetExists(body string, w []string, ex *ExistingPreData) (string, bool) {
+	if ex == nil {
+		return "", false
+	}
+	schema := w[1]
+	switch {
+	case schema == "-" && w[2] == "SCHEMA" && len(w) >= 4:
+		return "comment:" + w[3], ex.Schemas[w[3]]
+	case schema == "-" && w[2] == "EXTENSION" && len(w) >= 4:
+		return "comment:" + w[3], ex.Extensions[w[3]]
+	case schema == "-" && w[2] == "DATABASE":
+		return "comment:database", true
+	case w[2] == "TABLE" && len(w) >= 4:
+		k := schema + "." + w[3]
+		return "comment:" + k, ex.Tables[k]
+	case w[2] == "COLUMN" && len(w) >= 4:
+		tbl, _, ok := strings.Cut(w[3], ".")
+		if ok {
+			k := schema + "." + tbl
+			return "comment:" + k, ex.Tables[k]
+		}
+	case w[2] == "VIEW" && len(w) >= 4:
+		k := schema + "." + w[3]
+		return "comment:" + k, ex.Views[k]
+	case w[2] == "MATERIALIZED" && len(w) >= 5 && w[3] == "VIEW":
+		k := schema + "." + w[4]
+		return "comment:" + k, ex.MatViews[k]
+	case w[2] == "SEQUENCE" && len(w) >= 4:
+		k := schema + "." + w[3]
+		return "comment:" + k, ex.Sequences[k]
+	case w[2] == "TYPE" && len(w) >= 4:
+		k := schema + "." + w[3]
+		return "comment:" + k, ex.Types[k]
+	case w[2] == "DOMAIN" && len(w) >= 4:
+		k := schema + "." + w[3]
+		return "comment:" + k, ex.Domains[k]
+	case w[2] == "FUNCTION" || w[2] == "PROCEDURE" || w[2] == "AGGREGATE":
+		// "COMMENT <schema> FUNCTION <sig(...)> <owner>"
+		prefix := "COMMENT " + schema + " " + w[2] + " "
+		if strings.HasPrefix(body, prefix) {
+			rest := strings.TrimLeft(body[len(prefix):], " \t")
+			if closeParen := strings.LastIndexByte(rest, ')'); closeParen >= 0 {
+				k := schema + "." + rest[:closeParen+1]
+				return "comment:" + k, ex.Routines[k]
+			}
+		}
+	}
+	return "", false
+}
+
 // filterPostData comments out the INDEX, CONSTRAINT, FK CONSTRAINT and TRIGGER entries of objects that
 // already exist. The other post-data entries (index attachments, rules, policies, materialized view
 // refreshes) are kept: an index attachment can be repeated without harm.
@@ -268,10 +631,34 @@ func (r *Runner) dumpArgs(file string) (args, env []string, err error) {
 		"--no-publications",  // the migration publication belongs to s1 only
 		"--no-subscriptions", // subscriptions of s1 must not be recreated on s3
 		"--no-tablespaces",   // s3 has its own storage layout
-		"--file=" + file,
-		"--dbname=" + dsn,
+	}
+	if r.opts.NoOwner {
+		args = append(args, "--no-owner")
+	}
+	if r.opts.NoPrivileges {
+		args = append(args, "--no-privileges")
+	}
+	args = append(args, "--file="+file, "--dbname="+dsn)
+
+	if len(r.opts.IncludeTables) > 0 {
+		for _, t := range r.opts.IncludeTables {
+			args = append(args, "--table="+t)
+		}
+		return args, passwordEnv(password), nil
+	}
+
+	excluded := make(map[string]bool, len(r.opts.ExcludeSchemas))
+	for _, s := range r.opts.ExcludeSchemas {
+		if s == "" || excluded[s] {
+			continue
+		}
+		excluded[s] = true
+		args = append(args, "--exclude-schema="+s)
 	}
 	for _, s := range r.cfg.Filter.IncludeSchemas {
+		if excluded[s] {
+			continue
+		}
 		args = append(args, "--schema="+s)
 	}
 	for _, t := range r.cfg.Filter.ExcludeTables {
@@ -297,8 +684,14 @@ func (r *Runner) restoreArgs(file string, section Section, jobs int) (args, env 
 	args = []string{
 		"--section=" + string(section),
 		"--exit-on-error",
-		"--dbname=" + dsn,
 	}
+	if r.opts.NoOwner {
+		args = append(args, "--no-owner")
+	}
+	if r.opts.NoPrivileges {
+		args = append(args, "--no-privileges")
+	}
+	args = append(args, "--dbname="+dsn)
 	if section == PreData {
 		args = append(args, "--single-transaction")
 	}

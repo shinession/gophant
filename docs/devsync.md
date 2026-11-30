@@ -1,0 +1,157 @@
+# English
+
+## Server-to-Dev Partial Sync (`gophant devsync`)
+
+`gophant devsync` synchronizes databases, schemas and size-capped recent data from a source server (such as `s3`, PostgreSQL 18) to a developer machine with limited disk space. Unlike the migration stages (`snapshot`, `sync`, `cutover`), it uses **no replication slot and no publication** and treats the source server as strictly read-only. Code: [internal/devsync](../internal/devsync) and [internal/cli/devsync.go](../internal/cli/devsync.go).
+
+### How it works
+
+1. **Cluster-wide pre-flight & plan (no writes yet).**
+   - Checks source/target versions and `pg_dump` / `pg_restore` usability.
+   - Discovers databases when `databases.auto: true` (reusing `multidb`) or uses the single configured database.
+   - Excludes `gophant_meta` and `target.meta_schema` automatically on source so an active `s1 -> s3` migration's metadata is never touched or copied.
+   - Warns if source `gophant_meta.sync_state` is currently in stage `SNAPSHOT` (indexes on `s3` may still be incomplete).
+   - Estimates table size with `pg_class.reltuples`:
+     - `< devsync.max_rows` (default `1,000,000`): **full** sync.
+     - `>= devsync.max_rows`: **recent** sync (keeps only the latest `max_rows` rows).
+   - For every large (`recent`) table, resolves the order column in priority order:
+     1. Explicit rule in `devsync.tables` (`"database.schema.table"` takes precedence over `"schema.table"`).
+     2. First matching column from `devsync.order_columns` (default `["update_time", "updated_at", "refresh_at", "create_time", "created_at"]`).
+     3. Optional single-column integer/bigint identity or serial primary key when `devsync.fallback_identity_pk: true`.
+   - Verifies the column has a default B-tree ordering and (when `devsync.require_order_index: true` and `allow_unindexed` is not set) has a valid, non-partial leading B-tree index on source.
+   - Prints the complete plan. If any large table fails validation (or any extension is missing on target), every offending table across all databases is listed at once with suggested `devsync.tables` YAML snippets and `devsync` exits with code 1 without modifying target.
+
+2. **Initial sync on a fresh target database.**
+   - Creates the target database when missing and `databases.create_target: true` (omitting `OWNER` when `devsync.no_owner: true`).
+   - Dumps the schema (`pg_dump --schema-only --format=custom --no-owner --no-privileges --exclude-schema=gophant_meta`).
+   - Restores `pre-data`, streams all tables concurrently (`devsync.workers`) with binary `COPY` (automatic text fallback for non-portable types; small tables in full, large tables `ORDER BY <order_col> DESC LIMIT <max_rows>`), restores `post-data`, records table state and source watermarks in `<target.meta_schema>.devsync_tables`, and synchronizes sequences.
+
+3. **Subsequent syncs on an existing target database (incremental + DDL diff).**
+   - **Dropped tables**: when `devsync.drop_removed_tables: true`, tables recorded in `devsync_tables` that no longer exist on source are dropped on target (`DROP TABLE ... CASCADE`). Local developer-created tables not recorded in `devsync_tables` are never dropped.
+   - **Structural DDL changes**: columns (names, order, types, nullability, defaults, generated, identity, collation), persistence, partitioning, or constraints (PK, UNIQUE, CHECK, EXCLUSION) are compared via PostgreSQL catalogs. Any changed table is rebuilt (`DROP TABLE ... CASCADE`, restore table `pre-data`, copy data, restore `post-data` and any dependent views).
+   - **Index / trigger-only changes**: non-constraint indexes and triggers that changed on an otherwise unchanged table are dropped and recreated in place without re-copying the table's rows.
+   - **Non-table objects**: missing schemas/extensions/types/views/matviews/routines are restored from the schema dump; new enum values are added with `ALTER TYPE ... ADD VALUE IF NOT EXISTS`; views, materialized views and functions/procedures whose definitions changed are refreshed.
+   - **Small tables (`< max_rows`)**: refreshed cleanly in one atomic transaction (`TRUNCATE ONLY` + streaming `COPY`), overwriting any local developer edits with zero table bloat.
+   - **Large tables (`>= max_rows`)**:
+     - When structure is unchanged, PK exists, `order_column` is unchanged, a source watermark is recorded and `--full` is not set: probes source for `newWatermark` and counts rows with `order_column >= oldWatermark` (capped at `max_rows + 1`).
+     - If backlog `>= max_rows` (or target estimated rows `> 2 * max_rows`), automatically falls back to transactional `TRUNCATE ONLY` + `COPY` latest `max_rows` to avoid giant merges and reclaim disk space.
+     - Otherwise, streams the delta into a transaction-scoped `TEMP` staging table, merges via `INSERT ... ON CONFLICT (<pk>) DO UPDATE` (using `OVERRIDING SYSTEM VALUE` for `GENERATED ALWAYS AS IDENTITY` and `DO NOTHING` when all copyable columns are PK), prunes rows older than the `max_rows`-th newest row (breaking timestamp ties deterministically by PK), updates `devsync_tables` in the same transaction, and runs non-blocking `VACUUM` so dead tuple space is reused.
+   - **Sequences**: synchronized after data sync when `devsync.sync_sequences: true`.
+
+### Coexistence with an active `s1 -> s3` migration
+
+- All source connections set `default_transaction_read_only = on` and use `application_name = gophant-devsync`.
+- Every table read uses its own short `REPEATABLE READ READ ONLY` transaction on source, immediately releasing its `ACCESS SHARE` lock when that table finishes. Normal `INSERT`/`UPDATE`/`DELETE` replay on `s3` is never blocked by reads; only a `TRUNCATE` replayed on the exact same table waits briefly for that table's `COPY`.
+- Keep `databases.parallel: 1` and `devsync.workers: 2` (the defaults), avoid running during `s1 -> s3`'s initial `SNAPSHOT` stage, and optionally set `devsync.source_statement_timeout` to bound source queries.
+
+### Commands
+
+```text
+gophant devsync -c devsync.yaml                     # sync single DB or all discovered DBs
+gophant devsync -c devsync.yaml -d appdb            # limit to selected DB(s) (databases.auto: true)
+gophant devsync -c devsync.yaml --dry-run           # validate & print plan without modifying target
+gophant devsync -c devsync.yaml --full              # force full reload (ignore incremental watermarks)
+gophant devsync -c devsync.yaml --table public.foo  # sync only specific schema.table(s), repeatable
+```
+
+See [configs/devsync.example.yaml](../configs/devsync.example.yaml) for the complete annotated configuration template.
+
+### Configuration reference
+
+| Key | Default | Meaning |
+|---|---|---|
+| `devsync.max_rows` | `1000000` | Estimated row threshold (`pg_class.reltuples`) and retention row limit for large tables. |
+| `devsync.order_columns` | `["update_time", "updated_at", "refresh_at", "create_time", "created_at"]` | Candidate column names matched in order when no per-table rule is configured. |
+| `devsync.fallback_identity_pk` | `false` | Fall back to a single-column integer/bigint identity or serial PK when no candidate column matches. |
+| `devsync.require_order_index` | `true` | Require a valid non-partial leading B-tree index on the chosen order column unless overridden per table. |
+| `devsync.tables` | `{}` | Per-table overrides keyed by `"database.schema.table"` or `"schema.table"` (`order_column`, `allow_unindexed`, `max_rows`, `full`). |
+| `devsync.workers` | `2` | Concurrent table workers per database. |
+| `devsync.no_owner` | `true` | Pass `--no-owner` to `pg_dump`/`pg_restore` and omit `OWNER` on `CREATE DATABASE`. |
+| `devsync.no_privileges` | `true` | Pass `--no-privileges` to `pg_dump`/`pg_restore`. |
+| `devsync.sync_sequences` | `true` | Synchronize sequences from source after data sync. |
+| `devsync.sequence_offset` | `100` | Safety offset added to source sequence values. |
+| `devsync.drop_removed_tables` | `true` | Drop target tables previously tracked by `devsync` that no longer exist on source. |
+| `devsync.vacuum_after_prune` | `true` | Run non-blocking `VACUUM` after pruning old rows of a large table. |
+| `devsync.source_statement_timeout` | `"0"` | Optional `statement_timeout` on source read connections (`"0"` disables it). |
+
+### Known limitations
+
+- Large-table incremental sync is based on `order_column >= watermark`: physical `DELETE`s on source and local developer edits to older rows that were not updated on source are not detected until `--full` is run.
+- Foreign keys pointing from an unpruned table to pruned older rows of a large table are not relaxed automatically (recreate or omit them if foreign keys are introduced on capped tables).
+- Cross-table consistency on source is per-table (no global exported snapshot, intentionally avoiding a replication slot on source).
+
+---
+
+# 中文
+
+## 服务器到开发机同步（`gophant devsync`）
+
+`gophant devsync` 将源服务器（如 `s3`，PostgreSQL 18）的数据库、表结构和限流后的最新数据同步到硬盘空间有限的开发机。与迁移阶段（`snapshot`、`sync`、`cutover`）不同，它**不建复制槽、不建 publication**，对源服务器严格只读。代码位于 [internal/devsync](../internal/devsync) 和 [internal/cli/devsync.go](../internal/cli/devsync.go)。
+
+### 工作方式
+
+1. **全库预检与计划（写入前执行）。**
+   - 检查源库/目标库 PostgreSQL 版本及 `pg_dump` / `pg_restore` 可用性。
+   - `databases.auto: true` 时自动发现源库（复用 `multidb`），否则同步配置中的单个数据库。
+   - 自动排除源库上的 `gophant_meta` 和 `target.meta_schema`，不会触碰或拷贝正在运行的 `s1 -> s3` 迁移元数据。
+   - 只读检查源库 `gophant_meta.sync_state`，若发现其正处于 `SNAPSHOT` 阶段会发出警告（此时 `s3` 上索引可能尚未建完）。
+   - 使用 `pg_class.reltuples` 估算表行数：
+     - `< devsync.max_rows`（默认 `1,000,000`）：**全量**同步（`full`）。
+     - `>= devsync.max_rows`：**最近数据**同步（`recent`，只保留最新 `max_rows` 行）。
+   - 对每张大表按优先级解析排序列：
+     1. `devsync.tables` 显式配置（`"database.schema.table"` 优先于 `"schema.table"`）。
+     2. 按顺序匹配 `devsync.order_columns`（默认 `["update_time", "updated_at", "refresh_at", "create_time", "created_at"]`）。
+     3. 当 `devsync.fallback_identity_pk: true` 时，回退匹配单列整数/bigint 自增或 identity 主键。
+   - 校验该列具备默认 B-tree 排序能力，且在 `devsync.require_order_index: true`（未设置 `allow_unindexed`）时在源库有有效的非部分前导 B-tree 索引。
+   - 打印完整执行计划。只要任意库存在未通过校验的大表（或目标库缺少扩展），会一次性列出所有问题表及可直接参考的 `devsync.tables` YAML 片段，并以退出码 1 终止，**不改动开发机**。
+
+2. **开发机空库 / 新建库的首次同步。**
+   - 目标库不存在且 `databases.create_target: true` 时自动建库（`devsync.no_owner: true` 时不指定 `OWNER`）。
+   - 导出表结构（`pg_dump --schema-only --format=custom --no-owner --no-privileges --exclude-schema=gophant_meta`）。
+   - 恢复 `pre-data`，按 `devsync.workers` 并发流式二进制 `COPY`（不可移植类型自动回退文本；小表全量，大表 `ORDER BY <order_col> DESC LIMIT <max_rows>`），再恢复 `post-data`，在开发机的 `<target.meta_schema>.devsync_tables` 记录每张表状态与源库水位线，最后同步序列。
+
+3. **开发机已有库的后续同步（增量刷新 + DDL Diff）。**
+   - **源库已删的表**：`devsync.drop_removed_tables: true` 时，自动删除开发机上 `devsync_tables` 已记录但源库已不存在的表（`DROP TABLE ... CASCADE`）。开发者自己在开发机新建、未登记在 `devsync_tables` 中的本地表绝不会被删。
+   - **表结构变更**：通过系统目录对比列定义（列名、顺序、类型、非空、默认值、生成列、自增列、排序规则）、持久化属性、分区定义和约束（PK、UNIQUE、CHECK、EXCLUSION）。发生结构变更的表直接重建（`DROP TABLE ... CASCADE`、恢复 `pre-data`、重新拉取数据、恢复 `post-data` 及级联受影响的视图）。
+   - **仅索引 / 触发器变更**：表结构未变、仅非约束索引或触发器有变化时，就地删除并重建差异索引/触发器，无需重拉数据。
+   - **非表对象**：自动补齐缺失的 schema/扩展/自定义类型/视图/物化视图/函数；对已有枚举类型的新增枚举值执行 `ALTER TYPE ... ADD VALUE IF NOT EXISTS`；刷新定义变更的视图、物化视图和函数/存储过程。
+   - **小表（`< max_rows`）**：单事务内 `TRUNCATE ONLY` + 流式 `COPY` 全量刷新，干净覆盖本地调试修改且无表膨胀。
+   - **大表（`>= max_rows`）**：
+     - 结构未变、有主键、排序列未变、已有水位线且未传 `--full` 时：先在源库探测 `newWatermark` 并统计 `order_column >= oldWatermark` 的增量行数（上限 `max_rows + 1`）。
+     - 若增量 `>= max_rows`（落后过多）或开发机表估算行数 `> 2 * max_rows`，自动回退为单事务 `TRUNCATE ONLY` + `COPY` 最新 `max_rows` 行以回收空间并避免超大合并。
+     - 否则流式 `COPY` 增量到事务级 `TEMP` 暂存表，通过 `INSERT ... ON CONFLICT (<pk>) DO UPDATE` 合并（对 `GENERATED ALWAYS AS IDENTITY` 自动加 `OVERRIDING SYSTEM VALUE`，全列为主键时使用 `DO NOTHING`），按 `(order_column DESC, pk DESC)` 截断删除超出 `max_rows` 的更早数据，同事务更新 `devsync_tables`，提交后执行非阻塞 `VACUUM` 复用磁盘空间。
+   - **序列同步**：`devsync.sync_sequences: true` 时在数据同步后自动同步所有序列。
+
+### 与正在运行的 `s1 -> s3` 同步共存
+
+- 所有源库连接都会强制设置 `default_transaction_read_only = on` 并标记 `application_name = gophant-devsync`。
+- 每张表读取使用独立的 `REPEATABLE READ READ ONLY` 短事务，单表读完立刻释放 `ACCESS SHARE` 锁。`s3` 上正常的 `INSERT`/`UPDATE`/`DELETE` 回放不会被读阻塞；只有当 `s1 -> s3` 回放同一张表的 `TRUNCATE` 时才会短暂等待该表 `COPY` 结束。
+- 建议保持默认保守并发（`databases.parallel: 1`、`devsync.workers: 2`），避开 `s1 -> s3` 的初始 `SNAPSHOT` 阶段，必要时可配置 `devsync.source_statement_timeout` 限制源库单条查询时长。
+
+### 常用命令
+
+命令与英文版相同，见上方代码块。完整带注释的配置模板见 [configs/devsync.example.yaml](../configs/devsync.example.yaml)。
+
+### 配置参考
+
+| 配置项 | 默认值 | 含义 |
+|---|---|---|
+| `devsync.max_rows` | `1000000` | 大表估算行数阈值（`pg_class.reltuples`）及大表保留的最新行数上限。 |
+| `devsync.order_columns` | `["update_time", "updated_at", "refresh_at", "create_time", "created_at"]` | 未按表显式指定时按顺序匹配的候选排序列名。 |
+| `devsync.fallback_identity_pk` | `false` | 候选列名均未命中时，是否回退匹配单列整数/bigint 自增或 identity 主键。 |
+| `devsync.require_order_index` | `true` | 是否要求大表排序列在源库有有效的非部分前导 B-tree 索引（除非按表允许）。 |
+| `devsync.tables` | `{}` | 按表覆盖规则，键为 `"database.schema.table"` 或 `"schema.table"`（支持 `order_column`、`allow_unindexed`、`max_rows`、`full`）。 |
+| `devsync.workers` | `2` | 单库内并发同步表的 worker 数量。 |
+| `devsync.no_owner` | `true` | 向 `pg_dump`/`pg_restore` 传 `--no-owner`，建库时省略 `OWNER`。 |
+| `devsync.no_privileges` | `true` | 向 `pg_dump`/`pg_restore` 传 `--no-privileges`。 |
+| `devsync.sync_sequences` | `true` | 数据同步后自动同步序列。 |
+| `devsync.sequence_offset` | `100` | 序列同步的安全偏移量。 |
+| `devsync.drop_removed_tables` | `true` | 自动删除开发机上曾由 `devsync` 同步但源库已删的表。 |
+| `devsync.vacuum_after_prune` | `true` | 大表删除旧数据后执行非阻塞 `VACUUM` 复用空间。 |
+| `devsync.source_statement_timeout` | `"0"` | 源库只读连接的可选 `statement_timeout`（`"0"` 表示不限制）。 |
+
+### 已知限制
+
+- 大表增量同步基于 `order_column >= 水位线`：源库对大表历史行的物理 `DELETE`，以及开发机本地修改过但源库未更新的旧行，在普通增量同步中不会覆盖，如需完全对齐请使用 `--full`。
+- 若未来引入外键且未裁剪表引用了大表被裁掉的更早行，需自行处理或放宽外键校验。
+- 源库读取按单表事务一致（不建复制槽、不开跨表全局快照，以确保对源库零侵入）。

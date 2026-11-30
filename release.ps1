@@ -278,6 +278,7 @@ try {
         Assert-ExitCode "go build $target"
 
         Copy-Item -LiteralPath (Join-Path $RepoRoot 'configs/gophant.example.yaml') -Destination (Join-Path $stage 'configs')
+        Copy-Item -LiteralPath (Join-Path $RepoRoot 'configs/devsync.example.yaml') -Destination (Join-Path $stage 'configs')
         Copy-Item -LiteralPath (Join-Path $RepoRoot 'README.md') -Destination $stage
         Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'docs') -Filter '*.md' -File |
             Copy-Item -Destination (Join-Path $stage 'docs')

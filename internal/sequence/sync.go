@@ -88,12 +88,24 @@ const setvalSQL = `SELECT CASE WHEN to_regclass($1) IS NULL THEN NULL ELSE setva
 // idempotent. A sequence that does not exist on s3 (for example one that belongs to an excluded
 // table) is reported in Result.Missing and does not stop the others.
 func Sync(ctx context.Context, src, dst pg.Querier, filter *config.Filter, offset int64, logger *slog.Logger) (Result, error) {
+	return SyncExcluding(ctx, src, dst, filter, nil, offset, logger)
+}
+
+// SyncExcluding is like Sync, skipping any sequence whose schema is listed in excludeSchemas.
+func SyncExcluding(ctx context.Context, src, dst pg.Querier, filter *config.Filter, excludeSchemas []string, offset int64, logger *slog.Logger) (Result, error) {
 	seqs, err := List(ctx, src, filter)
 	if err != nil {
 		return Result{}, err
 	}
+	excluded := make(map[string]bool, len(excludeSchemas))
+	for _, s := range excludeSchemas {
+		excluded[s] = true
+	}
 	var res Result
 	for _, s := range seqs {
+		if excluded[s.Schema] {
+			continue
+		}
 		target := Target(s, offset)
 		var set *int64
 		if err := dst.QueryRow(ctx, setvalSQL, pg.Qualified(s.Schema, s.Name), target).Scan(&set); err != nil {

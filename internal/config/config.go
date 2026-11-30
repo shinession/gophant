@@ -35,6 +35,7 @@ type Config struct {
 	CDC       CDC       `yaml:"cdc"`
 	Cutover   Cutover   `yaml:"cutover"`
 	Verify    Verify    `yaml:"verify"`
+	DevSync   DevSync   `yaml:"devsync"`
 }
 
 // Source describes the PostgreSQL 16 source database (s1).
@@ -152,6 +153,115 @@ type Verify struct {
 	ChunkSize   int     `yaml:"chunk_size"`
 	Mode        string  `yaml:"mode"`
 	SampleRatio float64 `yaml:"sample_ratio"`
+}
+
+// DevSync configures server-to-developer partial synchronization ("gophant devsync").
+type DevSync struct {
+	// MaxRows is both the estimated row threshold (pg_class.reltuples) above which a table is
+	// capped and the maximum number of recent rows retained on the target.
+	MaxRows int64 `yaml:"max_rows"`
+	// OrderColumns lists candidate column names matched in priority order when a large table has
+	// no explicit entry in Tables.
+	OrderColumns []string `yaml:"order_columns"`
+	// FallbackIdentityPK allows falling back to a single-column integer/bigint identity or serial
+	// primary key when no candidate in OrderColumns exists on a large table. Defaults to false so
+	// ambiguous large tables are reported explicitly.
+	FallbackIdentityPK bool `yaml:"fallback_identity_pk"`
+	// RequireOrderIndex requires a valid non-partial leading B-tree index on the chosen order
+	// column of a large table unless the table rule sets allow_unindexed: true. Defaults to true.
+	RequireOrderIndex *bool `yaml:"require_order_index"`
+	// Workers is the number of tables synced concurrently within one database. Defaults to 2.
+	Workers int `yaml:"workers"`
+	// NoOwner passes --no-owner to pg_dump/pg_restore and omits OWNER on CREATE DATABASE.
+	// Defaults to true.
+	NoOwner *bool `yaml:"no_owner"`
+	// NoPrivileges passes --no-privileges to pg_dump/pg_restore. Defaults to true.
+	NoPrivileges *bool `yaml:"no_privileges"`
+	// SyncSequences synchronizes sequence values from source after copying data. Defaults to true.
+	SyncSequences *bool `yaml:"sync_sequences"`
+	// SequenceOffset is added to source sequence last_value. Defaults to 100.
+	SequenceOffset *int64 `yaml:"sequence_offset"`
+	// DropRemovedTables drops target tables that were previously synced by devsync and no longer
+	// exist on source. Target-only tables not tracked in devsync metadata are never dropped.
+	// Defaults to true.
+	DropRemovedTables *bool `yaml:"drop_removed_tables"`
+	// VacuumAfterPrune runs non-blocking VACUUM on a large table after pruning older rows so dead
+	// tuple space is reused. Defaults to true.
+	VacuumAfterPrune *bool `yaml:"vacuum_after_prune"`
+	// SourceStatementTimeout optionally limits how long a single read statement on the source may
+	// run (0 disables the timeout).
+	SourceStatementTimeout Duration `yaml:"source_statement_timeout"`
+	// Tables overrides per-table settings. Keys are "database.schema.table" (takes precedence) or
+	// "schema.table".
+	Tables map[string]DevSyncTableRule `yaml:"tables"`
+}
+
+// DevSyncTableRule overrides the devsync behavior for one table.
+type DevSyncTableRule struct {
+	// OrderColumn explicitly names the column that defines "recent" rows for this table.
+	OrderColumn string `yaml:"order_column"`
+	// AllowUnindexed allows using OrderColumn even when it has no leading B-tree index on source.
+	AllowUnindexed bool `yaml:"allow_unindexed"`
+	// MaxRows overrides devsync.max_rows for this table when > 0.
+	MaxRows int64 `yaml:"max_rows"`
+	// Full forces copying every row of this table regardless of its estimated row count.
+	Full bool `yaml:"full"`
+}
+
+// RequiresOrderIndex reports whether large tables must have a leading B-tree index on their order column.
+func (d *DevSync) RequiresOrderIndex() bool {
+	return d.RequireOrderIndex == nil || *d.RequireOrderIndex
+}
+
+// DropsOwner reports whether devsync omits ownership from DDL and CREATE DATABASE.
+func (d *DevSync) DropsOwner() bool { return d.NoOwner == nil || *d.NoOwner }
+
+// DropsPrivileges reports whether devsync omits GRANT/REVOKE statements from DDL.
+func (d *DevSync) DropsPrivileges() bool { return d.NoPrivileges == nil || *d.NoPrivileges }
+
+// SyncsSequences reports whether sequences are synchronized after data copy.
+func (d *DevSync) SyncsSequences() bool { return d.SyncSequences == nil || *d.SyncSequences }
+
+// EffectiveSequenceOffset returns the sequence safety offset for devsync.
+func (d *DevSync) EffectiveSequenceOffset() int64 {
+	if d.SequenceOffset != nil {
+		return *d.SequenceOffset
+	}
+	return 100
+}
+
+// DropsRemovedTables reports whether previously synced tables removed from source are dropped on target.
+func (d *DevSync) DropsRemovedTables() bool {
+	return d.DropRemovedTables == nil || *d.DropRemovedTables
+}
+
+// VacuumsAfterPrune reports whether VACUUM is run after pruning older rows of a large table.
+func (d *DevSync) VacuumsAfterPrune() bool {
+	return d.VacuumAfterPrune == nil || *d.VacuumAfterPrune
+}
+
+// RuleFor returns the explicit table rule for db.schema.table (taking precedence) or schema.table.
+func (d *DevSync) RuleFor(db, schema, table string) (DevSyncTableRule, bool) {
+	if len(d.Tables) == 0 {
+		return DevSyncTableRule{}, false
+	}
+	if db != "" {
+		if r, ok := d.Tables[db+"."+schema+"."+table]; ok {
+			return r, true
+		}
+	}
+	if r, ok := d.Tables[schema+"."+table]; ok {
+		return r, true
+	}
+	return DevSyncTableRule{}, false
+}
+
+// EffectiveMaxRows returns the row threshold/limit for a table, accounting for per-table overrides.
+func (d *DevSync) EffectiveMaxRows(db, schema, table string) int64 {
+	if r, ok := d.RuleFor(db, schema, table); ok && r.MaxRows > 0 {
+		return r.MaxRows
+	}
+	return d.MaxRows
 }
 
 // Duration is a time.Duration that is written as a string such as "5s" or "200ms" in YAML.
@@ -285,6 +395,15 @@ func (c *Config) ApplyDefaults() {
 	if c.Verify.SampleRatio == 0 {
 		c.Verify.SampleRatio = 0.1
 	}
+	if c.DevSync.MaxRows == 0 {
+		c.DevSync.MaxRows = 1000000
+	}
+	if c.DevSync.OrderColumns == nil {
+		c.DevSync.OrderColumns = []string{"update_time", "updated_at", "refresh_at", "create_time", "created_at"}
+	}
+	if c.DevSync.Workers == 0 {
+		c.DevSync.Workers = 2
+	}
 }
 
 // Validate checks the configuration and reports every problem at once.
@@ -372,6 +491,41 @@ func (c *Config) Validate() error {
 	}
 	if c.Verify.SampleRatio <= 0 || c.Verify.SampleRatio > 1 {
 		add("verify.sample_ratio must be in (0, 1]")
+	}
+	if c.DevSync.MaxRows < 1 {
+		add("devsync.max_rows must be >= 1")
+	}
+	if c.DevSync.Workers < 1 {
+		add("devsync.workers must be >= 1")
+	}
+	if c.DevSync.SequenceOffset != nil && *c.DevSync.SequenceOffset < 0 {
+		add("devsync.sequence_offset must be >= 0")
+	}
+	if c.DevSync.SourceStatementTimeout.Std() < 0 {
+		add("devsync.source_statement_timeout must be >= 0")
+	}
+	for _, col := range c.DevSync.OrderColumns {
+		if strings.TrimSpace(col) == "" {
+			add("devsync.order_columns has an empty entry")
+		}
+	}
+	for key, rule := range c.DevSync.Tables {
+		parts := strings.Split(key, ".")
+		validKey := (len(parts) == 2 || len(parts) == 3) && !strings.ContainsAny(key, "*?")
+		for _, p := range parts {
+			if p == "" {
+				validKey = false
+			}
+		}
+		if !validKey {
+			add("devsync.tables key %q is invalid: use schema.table or database.schema.table without wildcards", key)
+		}
+		if rule.MaxRows < 0 {
+			add("devsync.tables[%q].max_rows must be >= 0", key)
+		}
+		if rule.Full && rule.MaxRows > 0 {
+			add("devsync.tables[%q] cannot set both full: true and max_rows > 0", key)
+		}
 	}
 
 	return errors.Join(errs...)

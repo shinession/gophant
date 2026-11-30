@@ -1,0 +1,22 @@
+# Config that intentionally fails pre-flight because bad_no_col has no order column
+# and bad_no_idx has an unindexed update_time column.
+source:
+  dsn: "postgres://postgres:${GOPHANT_E2E_PASSWORD}@s3:5432/postgres?sslmode=disable"
+
+target:
+  dsn: "postgres://postgres:${GOPHANT_E2E_PASSWORD}@127.0.0.1:5432/postgres?sslmode=disable"
+  meta_schema: "gophant_meta"
+
+databases:
+  auto: true
+  exclude: ["postgres"]
+  parallel: 2
+  create_target: true
+
+tools:
+  pg_dump_bin: "/usr/lib/postgresql/18/bin/pg_dump"
+  pg_restore_bin: "/usr/lib/postgresql/18/bin/pg_restore"
+
+devsync:
+  max_rows: 500
+  workers: 2

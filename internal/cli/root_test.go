@@ -14,7 +14,7 @@ func TestRootRegistersEveryStage(t *testing.T) {
 	for _, c := range root.Commands() {
 		got[c.Name()] = true
 	}
-	for _, want := range []string{"precheck", "snapshot", "sync", "cutover", "verify", "status", "run"} {
+	for _, want := range []string{"precheck", "snapshot", "sync", "cutover", "verify", "status", "run", "devsync"} {
 		if !got[want] {
 			t.Errorf("subcommand %q is not registered", want)
 		}
@@ -29,6 +29,7 @@ func TestStageFlags(t *testing.T) {
 		"verify":   {"drop-slot", "force"},
 		"status":   {"json"},
 		"run":      {"yes"},
+		"devsync":  {"dry-run", "full", "table"},
 	}
 	for name, flags := range cases {
 		cmd, _, err := root.Find([]string{name})
@@ -63,7 +64,7 @@ func writeConfig(t *testing.T, extra string) string {
 // --database selects among the databases that were found, so it means nothing for a single database.
 func TestDatabaseFlagNeedsTheMultiDatabaseMode(t *testing.T) {
 	cfg := writeConfig(t, "")
-	for _, stage := range []string{"precheck", "snapshot", "sync", "cutover", "verify", "status"} {
+	for _, stage := range []string{"precheck", "snapshot", "sync", "cutover", "verify", "status", "devsync"} {
 		root := NewRootCommand("test", &bytes.Buffer{}, &bytes.Buffer{})
 		root.SetArgs([]string{stage, "-c", cfg, "-d", "crm"})
 		if err := root.Execute(); err == nil || !strings.Contains(err.Error(), "databases.auto") {
@@ -85,7 +86,7 @@ func TestRunNeedsTheMultiDatabaseMode(t *testing.T) {
 func TestMultiDatabaseModeConnectsFirst(t *testing.T) {
 	cfg := writeConfig(t, "databases:\n  auto: true\n")
 	stages := map[string][]string{
-		"precheck": nil, "snapshot": {"--yes"}, "sync": nil, "cutover": {"--yes"}, "verify": nil, "status": nil, "run": {"--yes"},
+		"precheck": nil, "snapshot": {"--yes"}, "sync": nil, "cutover": {"--yes"}, "verify": nil, "status": nil, "run": {"--yes"}, "devsync": {"--dry-run"},
 	}
 	for stage, flags := range stages {
 		root := NewRootCommand("test", &bytes.Buffer{}, &bytes.Buffer{})

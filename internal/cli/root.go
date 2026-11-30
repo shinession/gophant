@@ -75,6 +75,7 @@ them in one go. --database limits a command to some of them.`,
 		newVerifyCommand(opts),
 		newStatusCommand(opts),
 		newRunCommand(opts),
+		newDevSyncCommand(opts),
 	)
 	return root
 }

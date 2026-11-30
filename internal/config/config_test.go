@@ -165,6 +165,21 @@ func TestExampleConfigurationIsValid(t *testing.T) {
 	}
 }
 
+func TestDevSyncExampleConfigurationIsValid(t *testing.T) {
+	t.Setenv("S3_PASSWORD", "srcpass")
+	t.Setenv("DEV_PASSWORD", "devpass")
+	cfg, err := Load("../../configs/devsync.example.yaml")
+	if err != nil {
+		t.Fatalf("the devsync example configuration does not load: %v", err)
+	}
+	if !cfg.Databases.Auto || cfg.DevSync.MaxRows != 1000000 || cfg.DevSync.Workers != 2 || !cfg.DevSync.DropsOwner() {
+		t.Errorf("unexpected values in devsync.example.yaml: %+v", cfg.DevSync)
+	}
+	if !strings.Contains(cfg.Source.DSN, "srcpass@") || !strings.Contains(cfg.Target.DSN, "devpass@") {
+		t.Errorf("password placeholders were not expanded")
+	}
+}
+
 func TestDatabasesDefaults(t *testing.T) {
 	cfg, err := Parse([]byte(minimalYAML))
 	if err != nil {
@@ -269,5 +284,108 @@ func TestFilterWithoutIncludeSchemasMatchesEverything(t *testing.T) {
 	}
 	if !cfg.Filter.Match("anything", "goes") || !cfg.Filter.MatchSchema("anything") {
 		t.Error("an empty filter must match every table")
+	}
+}
+
+func TestDevSyncDefaults(t *testing.T) {
+	cfg, err := Parse([]byte(minimalYAML))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	d := &cfg.DevSync
+	if d.MaxRows != 1000000 || d.Workers != 2 || d.FallbackIdentityPK {
+		t.Errorf("unexpected scalar defaults: %+v", d)
+	}
+	if len(d.OrderColumns) == 0 || d.OrderColumns[0] != "update_time" {
+		t.Errorf("unexpected order_columns default: %v", d.OrderColumns)
+	}
+	if !d.RequiresOrderIndex() || !d.DropsOwner() || !d.DropsPrivileges() || !d.SyncsSequences() ||
+		!d.DropsRemovedTables() || !d.VacuumsAfterPrune() || d.EffectiveSequenceOffset() != 100 {
+		t.Errorf("unexpected boolean/offset defaults: %+v", d)
+	}
+}
+
+func TestDevSyncSectionAndRulePrecedence(t *testing.T) {
+	cfg, err := Parse([]byte(minimalYAML + `
+devsync:
+  max_rows: 500000
+  order_columns: []
+  fallback_identity_pk: true
+  require_order_index: false
+  workers: 3
+  no_owner: false
+  no_privileges: false
+  sync_sequences: false
+  sequence_offset: 25
+  drop_removed_tables: false
+  vacuum_after_prune: false
+  source_statement_timeout: "5m"
+  tables:
+    "public.events":
+      order_column: "created_at"
+      max_rows: 200000
+    "appdb.public.events":
+      order_column: "refresh_at"
+      allow_unindexed: true
+      max_rows: 100000
+    "public.lookup":
+      full: true
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	d := &cfg.DevSync
+	if d.MaxRows != 500000 || len(d.OrderColumns) != 0 || !d.FallbackIdentityPK || d.RequiresOrderIndex() ||
+		d.Workers != 3 || d.DropsOwner() || d.DropsPrivileges() || d.SyncsSequences() ||
+		d.EffectiveSequenceOffset() != 25 || d.DropsRemovedTables() || d.VacuumsAfterPrune() ||
+		d.SourceStatementTimeout.Std() != 5*time.Minute {
+		t.Errorf("explicit devsync settings were not preserved: %+v", d)
+	}
+	// database.schema.table takes precedence over schema.table.
+	r, ok := d.RuleFor("appdb", "public", "events")
+	if !ok || r.OrderColumn != "refresh_at" || !r.AllowUnindexed || d.EffectiveMaxRows("appdb", "public", "events") != 100000 {
+		t.Errorf("db-qualified rule precedence failed: ok=%v rule=%+v", ok, r)
+	}
+	// Another database falls back to schema.table.
+	r, ok = d.RuleFor("otherdb", "public", "events")
+	if !ok || r.OrderColumn != "created_at" || d.EffectiveMaxRows("otherdb", "public", "events") != 200000 {
+		t.Errorf("schema.table fallback failed: ok=%v rule=%+v", ok, r)
+	}
+	// Unconfigured table uses global max_rows.
+	if got := d.EffectiveMaxRows("appdb", "public", "other"); got != 500000 {
+		t.Errorf("EffectiveMaxRows default = %d, want 500000", got)
+	}
+}
+
+func TestDevSyncValidation(t *testing.T) {
+	_, err := Parse([]byte(minimalYAML + `
+devsync:
+  max_rows: -5
+  workers: -1
+  sequence_offset: -10
+  source_statement_timeout: "-1s"
+  order_columns: [""]
+  tables:
+    "badkey":
+      order_column: "id"
+    "public.wild*":
+      order_column: "id"
+    "public.both":
+      full: true
+      max_rows: 100
+    "public.neg":
+      max_rows: -1
+`))
+	if err == nil {
+		t.Fatal("expected devsync validation errors")
+	}
+	for _, want := range []string{
+		"devsync.max_rows", "devsync.workers", "devsync.sequence_offset",
+		"devsync.source_statement_timeout", "devsync.order_columns",
+		`"badkey"`, `"public.wild*"`, `"public.both"`, `"public.neg"`,
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error missing %q:\n%v", want, err)
+		}
 	}
 }

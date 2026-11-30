@@ -1,0 +1,33 @@
+# Config for the PostgreSQL 18 -> PostgreSQL 18 devsync end-to-end test.
+source:
+  dsn: "postgres://postgres:${GOPHANT_E2E_PASSWORD}@s3:5432/postgres?sslmode=disable"
+
+target:
+  dsn: "postgres://postgres:${GOPHANT_E2E_PASSWORD}@127.0.0.1:5432/postgres?sslmode=disable"
+  meta_schema: "gophant_meta"
+
+databases:
+  auto: true
+  exclude: ["postgres"]
+  parallel: 2
+  create_target: true
+
+tools:
+  pg_dump_bin: "/usr/lib/postgresql/18/bin/pg_dump"
+  pg_restore_bin: "/usr/lib/postgresql/18/bin/pg_restore"
+
+devsync:
+  max_rows: 500
+  workers: 2
+  no_owner: true
+  no_privileges: true
+  sync_sequences: true
+  sequence_offset: 100
+  drop_removed_tables: true
+  vacuum_after_prune: true
+  tables:
+    "appdb.public.bad_no_col":
+      full: true
+    "appdb.public.bad_no_idx":
+      order_column: "update_time"
+      allow_unindexed: true

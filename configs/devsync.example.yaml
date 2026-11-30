@@ -1,0 +1,79 @@
+# gophant devsync example configuration / gophant devsync 配置模板
+#
+# Synchronizes databases, schemas and size-capped recent data from a source server (e.g. s3, PG 18)
+# to a developer machine (PG 18) without replication slots or publications.
+# 从源服务器（如 s3，PG 18）同步数据库、表结构与限流后的最新数据到开发机（PG 18），不建复制槽或 publication。
+#
+# Copy this file to a local, untracked path and adjust it. ${NAME} expands from environment variables.
+# 复制本文件到本地（不纳入版本库）后修改。${NAME} 会从环境变量展开。
+
+source:
+  # Read-only connection to s3 (PostgreSQL 18). With databases.auto: true, connect to postgres.
+  # devsync sets default_transaction_read_only=on and never writes to source.
+  dsn: "postgres://readonly_user:${S3_PASSWORD}@s3-host:5432/postgres?sslmode=prefer"
+
+target:
+  # Connection to the developer PostgreSQL 18 server. The role needs CREATEDB (or superuser) when
+  # databases.create_target is true, and permission to SET session_replication_role = replica.
+  dsn: "postgres://postgres:${DEV_PASSWORD}@127.0.0.1:5432/postgres?sslmode=prefer"
+  # Schema on the developer database where devsync stores per-table watermarks and DDL metadata.
+  meta_schema: "gophant_meta"
+
+databases:
+  # true: discover all non-template databases on source; false: sync only the DB in source.dsn/target.dsn.
+  auto: true
+  include: []
+  exclude: ["postgres"]
+  # Databases synced concurrently. Keep at 1 to stay gentle on s3 while s1 -> s3 sync is running.
+  parallel: 1
+  # Create missing databases on the developer server automatically.
+  create_target: true
+
+tools:
+  # PostgreSQL 18 client tools (must be >= source PostgreSQL major version).
+  pg_dump_bin: "pg_dump"
+  pg_restore_bin: "pg_restore"
+
+filter:
+  # Empty include_schemas means every non-system schema (gophant_meta is always excluded automatically).
+  include_schemas: []
+  # Optional schema-qualified table exclusions, wildcards * and ? allowed, e.g. "public.tmp_*".
+  exclude_tables: []
+
+devsync:
+  # Row threshold (estimated via pg_class.reltuples) and retention limit for large tables.
+  # Tables with < max_rows estimated rows are synced in full; >= max_rows keep only the latest max_rows.
+  max_rows: 1000000
+  # Candidate column names matched in order when a large table has no explicit entry in tables.
+  order_columns: ["update_time", "updated_at", "refresh_at", "create_time", "created_at"]
+  # Fall back to a single-column integer/bigint identity or serial primary key when none of
+  # order_columns exist. Leave false to report every ambiguous large table explicitly.
+  fallback_identity_pk: false
+  # Require a valid non-partial leading B-tree index on the chosen order column of a large table
+  # unless that table sets allow_unindexed: true.
+  require_order_index: true
+  # Tables synced concurrently within one database. Keep modest (2) to limit load on s3.
+  workers: 2
+  # Omit ownership and privileges from DDL (and OWNER on CREATE DATABASE) so missing production roles
+  # do not block restoring onto a developer machine.
+  no_owner: true
+  no_privileges: true
+  # Synchronize sequences after copying data so local developer INSERTs do not collide with existing IDs.
+  sync_sequences: true
+  sequence_offset: 100
+  # Drop target tables previously tracked by devsync that no longer exist on source.
+  # Local developer-created tables not tracked by devsync are never dropped.
+  drop_removed_tables: true
+  # Run non-blocking VACUUM on a large table after pruning older rows so disk space is reused.
+  vacuum_after_prune: true
+  # Optional statement timeout on source read queries (e.g. "10m"; "0" disables it).
+  source_statement_timeout: "0"
+  # Per-table overrides for large tables (exact names, no wildcards).
+  # Key may be "database.schema.table" (takes precedence) or "schema.table".
+  tables:
+    # "appdb.public.sensor_log":
+    #   order_column: "refresh_at"
+    #   allow_unindexed: false
+    #   max_rows: 1000000
+    # "appdb.public.dict_large":
+    #   full: true
