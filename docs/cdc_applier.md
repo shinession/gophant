@@ -45,12 +45,48 @@ s1 walsender --pgoutput v1--> Reader --Event--> Applier --one s3 transaction--> 
 | Partitions | The publication uses `publish_via_partition_root`, so the root table name arrives and s3 routes the row. No `ONLY` on a partitioned root. |
 | `TRUNCATE` | One statement for all tables of the message, with `RESTART IDENTITY` and `CASCADE` as on s1. |
 | Results | An INSERT must store 1 row; an UPDATE must find exactly 1 row (otherwise the databases diverged: error); a DELETE that finds no row is a warning, more than 1 is an error. |
-| Schema drift | A column that s1 publishes and s3 lacks stops the replay with an error that names it. |
+| Column added on s1 | Since v0.1.8 the column is added on s3 in the s3 transaction of the batch and the replay goes on (next section). |
+| Schema drift | A column that s1 publishes and s3 lacks stops the replay with an error that names it when s3 also has a column that s1 does not publish (a renamed or replaced column), or when the column cannot be added on s3. |
+
+### Columns added on s1 (since v0.1.8)
+
+Logical replication does not carry DDL. After `ALTER TABLE ... ADD COLUMN` on s1, the next change of that table simply arrives with one more column. Up to v0.1.7 this stopped the stream of the database with "schema drift". A legacy client program that adds a column for every new reject code stopped the stream of one database that way on 2026-12-09.
+
+When a change carries a column that the s3 table lacks, the applier ([internal/applier/addcolumn.go](../internal/applier/addcolumn.go)):
+
+1. Reads the table on s3 again. A column that was added on s3 by hand is taken as it is.
+2. Refuses when s3 has a column, other than a generated one, that the change does not carry. That looks like a renamed or replaced column (a `DROP COLUMN` plus `ADD COLUMN` on s1 looks the same), which is never guessed. The stream of this database stops with both column lists in the error; rename, add or drop the columns on s3 so that they match s1, then start `sync` again.
+3. Sends the statements queued so far, so that rows written before the column was added are stored first.
+4. Reads the definition of the column on s1, in a read-only transaction with `search_path = pg_catalog` so that types and defaults come out schema-qualified: the type with its modifier (`format_type`), the collation when it is not the default of the type, `NOT NULL`, the default, identity, generated, and the value that the rows which existed before the column was added read on s1 (`attmissingval`, kept in the table or, for a partitioned root, in its partitions).
+5. Runs on s3, with `lock_timeout = 10s`, `ALTER TABLE t ADD COLUMN IF NOT EXISTS c <type> [COLLATE ...] [DEFAULT <value of the old rows>]`, then, each in a savepoint, `SET DEFAULT <default of s1>` (or `DROP DEFAULT` when s1 has none) and `SET NOT NULL`.
+6. Reads the table again and builds the statements of the change.
+
+All of this is part of the s3 transaction of the batch: the column, the rows and `applied_lsn` are committed together or not at all. The log has an INFO line `adding a column on s3 that was added on s1` with the statement, and the progress line counts `columns_added`.
+
+| Case on s1 | Result on s3 |
+|---|---|
+| `ADD COLUMN c integer` without default (what that legacy client does) | The same column. The old rows are `NULL` on both sides. |
+| `ADD COLUMN c ... DEFAULT <constant>`, also with `NOT NULL` | The same column, default and `NOT NULL`. The old rows get the value they read on s1, without a rewrite of the s3 table. |
+| A volatile default (`now()`, `nextval()`, `serial`) | s1 wrote a value into every old row in a table rewrite, which is not in the WAL. The old rows stay `NULL` on s3. The default is set when s3 can take it (a sequence that s3 lacks cannot), `NOT NULL` is left out while old rows are `NULL`. Warning. |
+| An identity or generated column | Added as a plain column. Warning: make it the same on s3 by hand before the cutover. |
+| A default or `NOT NULL` that s3 cannot take | The column is added anyway; the part that failed is left out with a warning (savepoint). |
+| A renamed column, or a column dropped and another added | The stream of this database stops (step 2). |
+| s1 no longer has the column when the change is applied | Added with the type of the change message, without type modifier. Warning. |
+
+Every warning is a WARN line `the added column differs from s1` with the table, the column and the reason. `gophant verify` shows the rows that differ; correct them on s3 before the cutover.
+
+Limits:
+
+* Only `ADD COLUMN` is followed. Other DDL is not: a new table still stops the stream with "does not exist on s3"; a column dropped on s1 stays on s3, new rows get its default or `NULL`, and a later `ADD COLUMN` on that table stops at step 2 until the column is dropped on s3 too. `ALTER COLUMN TYPE`, constraints and indexes are not copied.
+* The definition is read when the change is applied, not when it was written. If s1 rewrote the table in between (another `ADD COLUMN` with a volatile default, an identity column, `ALTER COLUMN TYPE`, `VACUUM FULL`, `CLUSTER`), the value of the old rows is gone from the catalog: they stay `NULL` on s3, with a warning. A stream that runs behind, for example after a stop, widens that window.
+* `ADD COLUMN` needs an `ACCESS EXCLUSIVE` lock on the s3 table. If a query on s3 holds the table for more than 10 s, the attempt ends with SQLSTATE `55P03` and `sync` tries again from `applied_lsn` after the backoff. Without the timeout every later reader of the table would queue behind the waiting `ALTER`.
+* The target role must be allowed to alter the table (owner or superuser).
+* A table without primary key (`REPLICA IDENTITY FULL`) locates rows by all columns. When the value of the old rows could not be reproduced (the cases with a warning), an UPDATE or DELETE of such an old row finds nothing and the stream stops with "the two databases have diverged". Correct the column on s3, then start `sync` again.
 
 ### Reconnects and shutdown
 
 * `sync` reads its state, checks the slot on s1 (exists, plugin, not invalidated, not ahead of `applied_lsn`) and starts the reader and the applier.
-* A transient error (network, server restart, deadlock, a slot still held by a dead connection) restarts the attempt after a backoff of 1 s growing to 30 s; the backoff starts again after 5 minutes of stable running. Every attempt reads `applied_lsn` from s3, so no state is carried over. A permanent error (a constraint violation, schema drift, a protocol error) ends `sync` with the reason.
+* A transient error (network, server restart, deadlock, a slot still held by a dead connection, a lock that `ADD COLUMN` could not get within its `lock_timeout`) restarts the attempt after a backoff of 1 s growing to 30 s; the backoff starts again after 5 minutes of stable running. Every attempt reads `applied_lsn` from s3, so no state is carried over. A permanent error (a constraint violation, schema drift, a protocol error) ends `sync` with the reason; in the multi-database mode it ends the stream of that database only.
 * SIGINT/SIGTERM stops the reader. The applier still commits what was received, the final position is reported to s1, and the process exits with code 0.
 * A watcher polls the stage every second: it switches the heartbeat to every second in `CUTOVER`, and stops the stream when the stage is `VERIFY` or `DONE`.
 
@@ -61,6 +97,8 @@ s1 walsender --pgoutput v1--> Reader --Event--> Applier --one s3 transaction--> 
 * A keepalive can arrive in the middle of a transaction. The idle position is only used when no transaction is open.
 * The stage watcher waited for the stream context, which nobody cancelled when the stream ended with an error: `sync` neither reconnected nor exited. Found by the end-to-end test that terminates the walsender. The reader now cancels the context when it returns.
 * Replication connections must set `DateStyle`, `IntervalStyle` and `extra_float_digits` explicitly; `gophant` does, as the built-in subscriber does.
+* The value of the old rows of a partitioned table is kept in the partitions, not in the root, which has no storage; and `pg_partition_tree()` returns no rows for an ordinary table. The first test build read the root only (the old rows of a partitioned table got `NULL`), the second the partition tree only (ordinary tables lost the value). The query now reads the table itself and its leaf partitions. Found by the scratch-server tests, not by the unit tests.
+* The statements queued in the batch must go to s3 before the `ALTER`: a row inserted before the column was added reads the old-row value on s1, and would get the later default on s3 if its INSERT ran after `SET DEFAULT`.
 
 ---
 
@@ -106,12 +144,48 @@ s1 walsender --pgoutput v1--> Reader --Event--> Applier --one s3 transaction--> 
 | 分区表 | publication 使用 `publish_via_partition_root`，到达的是根表名，由 s3 路由到分区。分区根表不使用 `ONLY`。 |
 | `TRUNCATE` | 消息中所有表合并成一条语句，`RESTART IDENTITY` 和 `CASCADE` 与 s1 一致。 |
 | 结果检查 | INSERT 必须存入 1 行；UPDATE 必须恰好找到 1 行（否则两个库已分叉：报错）；DELETE 找不到行只是警告，超过 1 行是错误。 |
-| Schema drift | s1 发布了而 s3 没有的列，会让回放带着列名报错并停止。 |
+| s1 新增的列 | 从 v0.1.8 起，该列会在本批次的 s3 事务内加到 s3 上，回放继续（见下一节）。 |
+| Schema drift | s1 发布了而 s3 没有的列，如果 s3 同时还有 s1 不发布的列（被改名或被替换的列），或者该列无法加到 s3 上，回放会带着列名报错并停止。 |
+
+### s1 新增的列（从 v0.1.8 起）
+
+逻辑复制不传送 DDL。s1 执行 `ALTER TABLE ... ADD COLUMN` 之后，这张表的下一条变更只是多带了一列。到 v0.1.7 为止，这会让该库的流以"schema drift"停止。一个旧的客户端程序每出现一个新的不良代码就加一列，2026-12-09 有一个库的流因此停止。
+
+当一条变更带有 s3 表中没有的列时，回放器（[internal/applier/addcolumn.go](../internal/applier/addcolumn.go)）：
+
+1. 重新读取 s3 上的这张表。在 s3 上手工加好的列按原样使用。
+2. 如果 s3 有一列（生成列除外）不在这条变更里，则拒绝。这看起来像是被改名或被替换的列（s1 上 `DROP COLUMN` 加 `ADD COLUMN` 看起来一样），这种情况绝不猜测。该库的流停止，错误中列出两边的列；在 s3 上改名、添加或删除列使其与 s1 一致，然后重新启动 `sync`。
+3. 先发送已排队的语句，使列添加之前写入的行先存入。
+4. 在只读事务中、以 `search_path = pg_catalog` 从 s1 读取该列的定义，使类型和默认值都带 schema 限定：带修饰符的类型（`format_type`）、与类型默认值不同时的排序规则、`NOT NULL`、默认值、identity、生成列，以及该列添加之前已存在的行在 s1 上读到的值（`attmissingval`，保存在表中，分区根表则保存在各分区中）。
+5. 在 s3 上以 `lock_timeout = 10s` 执行 `ALTER TABLE t ADD COLUMN IF NOT EXISTS c <type> [COLLATE ...] [DEFAULT <旧行的值>]`，然后各自在一个 savepoint 中执行 `SET DEFAULT <s1 的默认值>`（s1 没有默认值时为 `DROP DEFAULT`）和 `SET NOT NULL`。
+6. 重新读取这张表，构建该变更的语句。
+
+以上全部属于本批次的 s3 事务：列、行和 `applied_lsn` 一起提交，或者都不提交。日志中有一条 INFO `adding a column on s3 that was added on s1`，带有执行的语句；进度行统计 `columns_added`。
+
+| s1 上的情形 | s3 上的结果 |
+|---|---|
+| 不带默认值的 `ADD COLUMN c integer`（该旧客户端的做法） | 相同的列。旧行两边都是 `NULL`。 |
+| `ADD COLUMN c ... DEFAULT <常量>`，也包括带 `NOT NULL` | 相同的列、默认值和 `NOT NULL`。旧行得到它们在 s1 上读到的值，s3 表不需要重写。 |
+| 易变默认值（`now()`、`nextval()`、`serial`） | s1 在重写表时给每个旧行写入了值，这不在 WAL 中。旧行在 s3 上保持 `NULL`。s3 能接受时设置默认值（s3 没有的序列就不能），旧行为 `NULL` 时不设 `NOT NULL`。警告。 |
+| identity 列或生成列 | 作为普通列添加。警告：割接前在 s3 上手工改成一样。 |
+| s3 无法接受的默认值或 `NOT NULL` | 列照样添加；失败的部分被跳过并给出警告（savepoint）。 |
+| 被改名的列，或删除一列再加另一列 | 该库的流停止（第 2 步）。 |
+| 回放该变更时 s1 已没有这一列 | 按变更消息中的类型添加，没有类型修饰符。警告。 |
+
+每条警告都是一条 WARN `the added column differs from s1`，带有表、列和原因。`gophant verify` 会显示不一致的行；割接前在 s3 上改正。
+
+限制：
+
+* 只跟随 `ADD COLUMN`。其他 DDL 不跟随：新表仍会让流以"does not exist on s3"停止；s1 上删除的列留在 s3 上，新行得到它的默认值或 `NULL`，之后这张表再 `ADD COLUMN` 会在第 2 步停止，直到在 s3 上也删除该列。`ALTER COLUMN TYPE`、约束和索引不会复制。
+* 定义是在回放该变更时读取的，而不是在写入时。如果 s1 在这期间重写了表（另一个带易变默认值的 `ADD COLUMN`、identity 列、`ALTER COLUMN TYPE`、`VACUUM FULL`、`CLUSTER`），旧行的值已从系统表中消失：它们在 s3 上保持 `NULL`，并给出警告。流落后时（例如停止过之后），这个窗口会变大。
+* `ADD COLUMN` 需要 s3 表上的 `ACCESS EXCLUSIVE` 锁。如果 s3 上有查询占用这张表超过 10 秒，这次尝试以 SQLSTATE `55P03` 结束，`sync` 退避后从 `applied_lsn` 重试。没有这个超时，该表之后的每个读取都会排在等待中的 `ALTER` 后面。
+* 目标角色必须有权修改这张表（owner 或 superuser）。
+* 没有主键的表（`REPLICA IDENTITY FULL`）用所有列定位行。旧行的值无法复现时（带警告的情形），对这种旧行的 UPDATE 或 DELETE 找不到行，流会以"the two databases have diverged"停止。在 s3 上改正该列，然后重新启动 `sync`。
 
 ### 重连与关闭
 
 * `sync` 读取状态，检查 s1 上的槽（存在、插件、未失效、不超前于 `applied_lsn`），然后启动 reader 和回放器。
-* 暂时性错误（网络、服务器重启、死锁、槽仍被已死的连接占用）会在退避后重新开始一次尝试，退避从 1 秒增长到 30 秒，稳定运行 5 分钟后重新从头计算。每次尝试都从 s3 读取 `applied_lsn`，不携带任何状态。永久性错误（约束冲突、schema drift、协议错误）会让 `sync` 带着原因结束。
+* 暂时性错误（网络、服务器重启、死锁、槽仍被已死的连接占用、`ADD COLUMN` 在其 `lock_timeout` 内拿不到锁）会在退避后重新开始一次尝试，退避从 1 秒增长到 30 秒，稳定运行 5 分钟后重新从头计算。每次尝试都从 s3 读取 `applied_lsn`，不携带任何状态。永久性错误（约束冲突、schema drift、协议错误）会让 `sync` 带着原因结束；多库模式下只结束该库的流。
 * SIGINT/SIGTERM 停止 reader。回放器仍会提交已经收到的内容，最终位点汇报给 s1，进程以退出码 0 结束。
 * 一个观察协程每秒轮询阶段：在 `CUTOVER` 时把心跳切换为每秒一次，在阶段为 `VERIFY` 或 `DONE` 时停止流。
 
@@ -122,3 +196,5 @@ s1 walsender --pgoutput v1--> Reader --Event--> Applier --one s3 transaction--> 
 * keepalive 可能在事务中途到达。只有在没有打开的事务时才使用空闲位点。
 * 阶段观察协程等待的是流的 context，而流因错误结束时没有人取消它：`sync` 既不重连也不退出。这是终止 walsender 的端到端测试发现的。现在 reader 返回时会取消该 context。
 * 复制连接必须显式设置 `DateStyle`、`IntervalStyle` 和 `extra_float_digits`；`gophant` 与内置订阅端一样这样做。
+* 分区表旧行的值保存在各分区中，而不在没有存储的根表中；而 `pg_partition_tree()` 对普通表不返回任何行。第一个测试版本只读根表（分区表的旧行得到 `NULL`），第二个只读分区树（普通表丢失了该值）。现在的查询同时读取表本身和它的叶子分区。这是临时服务器上的测试发现的，单元测试发现不了。
+* 批次中已排队的语句必须在 `ALTER` 之前发往 s3：列添加之前插入的行在 s1 上读到的是旧行的值，如果它的 INSERT 在 `SET DEFAULT` 之后执行，在 s3 上就会得到后来的默认值。

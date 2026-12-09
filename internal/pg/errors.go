@@ -11,8 +11,10 @@ import (
 )
 
 // IsRetryable reports whether err is a transient failure after which a stage may reconnect and
-// resume from its persisted position: network problems, server restarts, deadlocks and a replication
-// slot that the server still considers active.
+// resume from its persisted position: network problems, server restarts, deadlocks, a replication
+// slot that the server still considers active and a lock that could not be taken within
+// lock_timeout (gophant sets lock_timeout only where waiting longer would block others, such as the
+// ADD COLUMN of the applier).
 //
 // Everything else (authentication, syntax, constraint and data errors, cancelled contexts) is
 // permanent: retrying would loop forever, so the caller reports it and stops.
@@ -33,6 +35,8 @@ func IsRetryable(err error) bool {
 		case pgErr.Code == "57P01", pgErr.Code == "57P02", pgErr.Code == "57P03": // shutdown, crash, not accepting
 			return true
 		case pgErr.Code == "55006": // object_in_use: the slot is still active for a dead connection
+			return true
+		case pgErr.Code == "55P03": // lock_not_available: lock_timeout expired
 			return true
 		}
 		return false

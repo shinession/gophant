@@ -43,7 +43,7 @@
 ### D. Known limits
 
 * One table is copied by one stream. A single huge table that is not partitioned is not split.
-* The DDL of s1 must stay frozen from `snapshot` to the end of the cutover. A column that exists on s1 but not on s3 stops the replay with a "schema drift" error instead of dropping data.
+* The DDL of s1 must stay frozen from `snapshot` to the end of the cutover, with one exception since v0.1.8: a column added on s1 while `sync` streams is added on s3 as well ([cdc_applier.md](cdc_applier.md), "Columns added on s1"). A renamed or replaced column, a new table and every other DDL still stop the replay with an error instead of dropping data.
 * Large objects, the contents of materialized views after the post-data import, and the data written to UNLOGGED tables after the copy are not migrated; `precheck` warns about the first and the third.
 * Tested: PostgreSQL 16 to 18 in Docker, one small data set, the scenarios in [testing.md](testing.md). Not measured: throughput on large data, TLS connections, a PostgreSQL 16 server with a different encoding or collation.
 
@@ -94,6 +94,6 @@
 ### D. 已知限制
 
 * 一张表由一个流拷贝。没有分区的单个超大表不会被拆分。
-* 从 `snapshot` 到割接结束，s1 的 DDL 必须保持冻结。s1 上有而 s3 上没有的列会让回放以"schema drift"错误停止，而不是丢弃数据。
+* 从 `snapshot` 到割接结束，s1 的 DDL 必须保持冻结，从 v0.1.8 起有一个例外：`sync` 运行期间 s1 新增的列也会加到 s3 上（[cdc_applier.md](cdc_applier.md)，"s1 新增的列"）。被改名或被替换的列、新表以及其他所有 DDL 仍会让回放报错停止，而不是丢弃数据。
 * 大对象、post-data 导入之后物化视图的内容、拷贝之后写入 UNLOGGED 表的数据不会被迁移；`precheck` 会对第一项和第三项给出警告。
 * 已测试：Docker 中 PostgreSQL 16 到 18，一份小数据集，场景见 [testing.md](testing.md)。未测量：大数据量下的吞吐、TLS 连接、编码或排序规则不同的 PostgreSQL 16 服务器。

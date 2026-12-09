@@ -41,6 +41,8 @@ type Stats struct {
 	Deletes        atomic.Int64
 	Truncates      atomic.Int64
 	MissingDeletes atomic.Int64
+	// ColumnsAdded counts the columns added on s3 because s1 added them (see addcolumn.go).
+	ColumnsAdded atomic.Int64
 }
 
 // Applier replays transactions on s3. One goroutine drives it; the connection is not shared.
@@ -50,6 +52,9 @@ type Applier struct {
 	dstCfg   *pgx.ConnConfig
 	progress *cdc.Progress
 	logger   *slog.Logger
+	// src reads the definition of a column that s1 added and s3 lacks. Without it such a column stops
+	// the replay.
+	src SourceCatalog
 
 	conn   *pgx.Conn
 	tables map[string]*TableMeta
@@ -58,14 +63,15 @@ type Applier struct {
 	Stats Stats
 }
 
-// New prepares an applier. The connection is opened by Run.
-func New(cfg *config.Config, progress *cdc.Progress, logger *slog.Logger) (*Applier, error) {
+// New prepares an applier. The connection is opened by Run. src is s1, used to read the definition
+// of a column that s1 added; nil turns that off.
+func New(cfg *config.Config, src SourceCatalog, progress *cdc.Progress, logger *slog.Logger) (*Applier, error) {
 	dstCfg, err := pg.ParseConfig(cfg.Target.DSN, "gophant-apply")
 	if err != nil {
 		return nil, fmt.Errorf("target: %w", err)
 	}
 	return &Applier{
-		cfg: cfg, store: meta.NewStore(cfg.Target.MetaSchema), dstCfg: dstCfg,
+		cfg: cfg, store: meta.NewStore(cfg.Target.MetaSchema), dstCfg: dstCfg, src: src,
 		progress: progress, logger: logger, tables: make(map[string]*TableMeta),
 	}, nil
 }
@@ -210,7 +216,7 @@ func (a *Applier) applyBatch(ctx context.Context, txs []*cdc.Tx) (err error) {
 	for _, t := range txs {
 		if err := t.Changes.Iterate(func(c cdc.Change) error {
 			changes++
-			return a.queueChange(ctx, tx, w, c)
+			return a.queueChange(ctx, w, c)
 		}); err != nil {
 			return err
 		}
@@ -240,8 +246,9 @@ func (a *Applier) applyBatch(ctx context.Context, txs []*cdc.Tx) (err error) {
 	return nil
 }
 
-// queueChange builds the statement of one change and adds it to the batch.
-func (a *Applier) queueChange(ctx context.Context, q pg.Querier, w *batchWriter, c cdc.Change) error {
+// queueChange builds the statement of one change and adds it to the batch. A column that s1 added
+// is added on s3 first (tableFor).
+func (a *Applier) queueChange(ctx context.Context, w *batchWriter, c cdc.Change) error {
 	var (
 		st   Stmt
 		skip bool
@@ -250,17 +257,17 @@ func (a *Applier) queueChange(ctx context.Context, q pg.Querier, w *batchWriter,
 	switch c.Op {
 	case cdc.OpInsert:
 		var tm *TableMeta
-		if tm, err = a.tableMeta(ctx, q, c.Rel); err == nil {
+		if tm, err = a.tableFor(ctx, w, c.Rel); err == nil {
 			st, err = BuildInsert(c.Rel, tm, c.New)
 		}
 	case cdc.OpUpdate:
 		var tm *TableMeta
-		if tm, err = a.tableMeta(ctx, q, c.Rel); err == nil {
+		if tm, err = a.tableFor(ctx, w, c.Rel); err == nil {
 			st, skip, err = BuildUpdate(c.Rel, tm, c.OldKind, c.Old, c.New)
 		}
 	case cdc.OpDelete:
 		var tm *TableMeta
-		if tm, err = a.tableMeta(ctx, q, c.Rel); err == nil {
+		if tm, err = a.tableFor(ctx, w, c.Rel); err == nil {
 			st, err = BuildDelete(c.Rel, tm, c.Old)
 		}
 	case cdc.OpTruncate:

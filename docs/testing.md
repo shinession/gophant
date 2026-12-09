@@ -9,7 +9,7 @@
 | Package | Covered |
 |---|---|
 | `internal/config` | defaults, `${NAME}` expansion, unknown keys, validation messages, the table filter, the `databases` section (defaults, include and exclude, validation) |
-| `internal/pg` | splitting the password out of a connection string (URL and keyword form), no leak in errors, replacing the database of a connection string (also names that need escaping) |
+| `internal/pg` | splitting the password out of a connection string (URL and keyword form), no leak in errors, replacing the database of a connection string (also names that need escaping), which server errors are transient (a lock timeout is) |
 | `internal/meta` | the DDL, stage values, start position, the guarded `applied_lsn` statement |
 | `internal/catalog` | which column types are safe for binary COPY (arrays, composites, domains, ranges, recursion) |
 | `internal/precheck` | the judgement of every rule, the report and its output, the capacity for several slots, a publication that is missing or will be created |
@@ -17,11 +17,23 @@
 | `internal/devsync` | the plan of every table (order column, the actions on an existing target, resuming or finishing an interrupted copy and when a copy starts over, empty never-synced target tables copied like new ones, tables removed from source), which copies are chunked, the COPY, upsert, prune, block range and duplicate key statements, the DDL diff |
 | `internal/snapshot` | the COPY statements, quoting of hostile identifiers, order of the tables, the snapshot name check |
 | `internal/cdc` | `pgoutput` messages built byte by byte and decoded, the scope filter, the spill file (order, relation versions, truncates, cleanup), the progress counters |
-| `internal/applier` | the SQL builder: ordinary table, unchanged TOAST, composite key, key change, no primary key with `NULL` and duplicates, generated and identity columns, partitioned root, text comparison, truncate, quoting |
+| `internal/applier` | the SQL builder: ordinary table, unchanged TOAST, composite key, key change, no primary key with `NULL` and duplicates, generated and identity columns, partitioned root, text comparison, truncate, quoting; the plan of a column added on s1 (no default, constant default with `NOT NULL`, default dropped later, volatile default, unreadable value of the old rows, collation, identity and generated, column gone from s1, hostile names), missing and unpublished columns, the drift error |
 | `internal/sequence` | the target value: direction, clamping, overflow |
 | `internal/verify` | chunk boundaries, range queries, sampling, the report |
 | `internal/multidb` | slot names (valid, stable, distinct for names that differ in case or only in characters that are replaced), the configuration derived for a database, the selection of databases, the line writer, the combined precheck report (cluster checks once, merged roles, the scripts, ready / blocked / skipped), the parallelism bounds and the pipeline (a stream does not hold a copy's place, a failure stays with its database), the question before a database is skipped, the summary, the status table |
 | `internal/cutover`, `internal/status`, `internal/format`, `internal/cli` | the lag arithmetic, the status output and JSON, number formatting, the command tree, the confirmation prompt, the rules of `--database` and `run` |
+
+### Tests against a scratch server
+
+`internal/applier/addcolumn_pg_test.go` replays hand-built transactions through the real applier. They are skipped unless `GOPHANT_TEST_PG` holds the connection string of a throwaway PostgreSQL 12 or later whose role is a superuser; they create the databases `gophant_it_s1` (playing s1) and `gophant_it_s3` (playing s3) there and drop them at the end. Never point it at a server that holds real data.
+
+```text
+GOPHANT_TEST_PG="postgres://postgres@127.0.0.1:55440/postgres?sslmode=disable" go test -count=1 -run TestPG ./internal/applier/
+```
+
+Covered (columns added on s1, about 10 s): a column without default, with an UPDATE as the first change; a constant default with `NOT NULL` on a table without primary key, where the UPDATE and DELETE of old rows only find them when the value of the old rows is right; a partitioned root; the order of the batch (a row inserted before the column was added keeps the old-row value, not the later default); a generated column that is not taken for a renamed one; a rename that stops and leaves s3 and `applied_lsn` untouched; no source catalog; a column added on s3 by hand while the applier runs; a lock held on s3 (`55P03`, retryable) and an INSERT later in the batch that waits longer than that timeout; a type found through the `search_path` of s1 only; a default that s3 cannot take (sequence missing).
+
+Mutation check (scratch script, not in the repository): 23 deliberate changes of the new code (feature off, guard removed, no flush, no lock timeout or no reset, missing value ignored or read from the wrong relations, no `search_path`, no savepoint, no fallback, each kind of change bypassing the column check, the source not passed, `55P03` not transient, and more) were each caught by at least one test.
 
 ### End-to-end tests
 
@@ -55,7 +67,7 @@ The test builds the `linux/amd64` binary into `bin/`, starts fresh containers an
 
 ### Not covered
 
-TLS connections, other PostgreSQL versions, large data volumes and throughput, a different encoding or collation between s1 and s3, partitioned tables with several levels, `snapshot.skip_ddl = true`, extensions, and tables that use a column type without a binary format. A shutdown, a crash or a rollback of s3 while `sync` runs, and an invalidated slot, were checked by hand only (see section 6 of [operations.md](operations.md)). The multi-database mode ran with at most seven databases; not covered: a database whose locale provider is ICU, an encoding other than UTF8, and a cluster with many more databases. Resuming an interrupted `devsync` (a process killed during the copy and during the index build, a lost connection, rows changed on source between two runs, a source table rewritten in between, `--full`, `--table`, two runs on the same table, `chunk_mb: 0`, an empty never-synced target table) was checked by hand against two local PostgreSQL 18 servers; there is no automated end-to-end test for it.
+Columns added on s1 were run with the real binary against two local PostgreSQL 18 servers (the old v0.1.7 stopped on the column, v0.1.8 resumed from that position, then the cases of [cdc_applier.md](cdc_applier.md) in the multi-database mode, `verify` reporting exactly the tables with a warning); not with PostgreSQL 16 as s1 (this machine has no PostgreSQL 16 `initdb`) and not in the Docker end-to-end tests. TLS connections, other PostgreSQL versions, large data volumes and throughput, a different encoding or collation between s1 and s3, partitioned tables with several levels, `snapshot.skip_ddl = true`, extensions, and tables that use a column type without a binary format. A shutdown, a crash or a rollback of s3 while `sync` runs, and an invalidated slot, were checked by hand only (see section 6 of [operations.md](operations.md)). The multi-database mode ran with at most seven databases; not covered: a database whose locale provider is ICU, an encoding other than UTF8, and a cluster with many more databases. Resuming an interrupted `devsync` (a process killed during the copy and during the index build, a lost connection, rows changed on source between two runs, a source table rewritten in between, `--full`, `--table`, two runs on the same table, `chunk_mb: 0`, an empty never-synced target table) was checked by hand against two local PostgreSQL 18 servers; there is no automated end-to-end test for it.
 
 ---
 
@@ -70,7 +82,7 @@ TLS connections, other PostgreSQL versions, large data volumes and throughput, a
 | Package | 覆盖内容 |
 |---|---|
 | `internal/config` | 默认值、`${NAME}` 展开、未知配置项、校验信息、表过滤、`databases` 配置段（默认值、include 和 exclude、校验） |
-| `internal/pg` | 从连接串中拆出密码（URL 形式和键值形式），错误信息不泄露密码，替换连接串中的库名（包括需要转义的名字） |
+| `internal/pg` | 从连接串中拆出密码（URL 形式和键值形式），错误信息不泄露密码，替换连接串中的库名（包括需要转义的名字），哪些服务器错误属于暂时性错误（锁超时属于） |
 | `internal/meta` | DDL、阶段取值、起始位点、带保护的 `applied_lsn` 语句 |
 | `internal/catalog` | 哪些列类型可以安全地用二进制 COPY（数组、复合类型、domain、range、递归） |
 | `internal/precheck` | 每条规则的判断、报告及其输出、多个槽的容量、缺少或将被创建的 publication |
@@ -78,11 +90,21 @@ TLS connections, other PostgreSQL versions, large data volumes and throughput, a
 | `internal/devsync` | 每张表的计划（排序列、开发机已有库时的动作、中断拷贝的续传或收尾以及何时整表重来、为空且从未同步过的目标表按新表拷贝、源库已删除的表）、哪些拷贝分段、COPY / upsert / 裁剪 / 块范围 / 重复主键语句、DDL 差异 |
 | `internal/snapshot` | COPY 语句、恶意标识符的引用、表的顺序、快照名检查 |
 | `internal/cdc` | 逐字节构造并解码 `pgoutput` 消息、范围过滤、溢写文件（顺序、relation 版本、truncate、清理）、进度计数 |
-| `internal/applier` | SQL 构建：普通表、未变更 TOAST、复合主键、改主键、无主键且含 `NULL` 和重复行、生成列和 identity 列、分区根表、文本比较、truncate、引用 |
+| `internal/applier` | SQL 构建：普通表、未变更 TOAST、复合主键、改主键、无主键且含 `NULL` 和重复行、生成列和 identity 列、分区根表、文本比较、truncate、引用；s1 新增列的处理计划（无默认值、带 `NOT NULL` 的常量默认值、之后删除的默认值、易变默认值、读不到的旧行值、排序规则、identity 和生成列、s1 上已不存在的列、恶意命名），缺失的列和未发布的列，drift 错误 |
 | `internal/sequence` | 目标值：方向、边界限制、溢出 |
 | `internal/verify` | 分片边界、区间查询、抽样、报告 |
 | `internal/multidb` | 槽名（合法、稳定，大小写不同或只在被替换的字符上不同的名字也互不相同）、为某个库派生的配置、库的选择、行前缀写入器、合并的预检报告（集群检查只显示一次、合并的角色、脚本、ready / blocked / skipped）、并发上限和流水线（流不占用拷贝的名额、失败只留在它自己的库里）、跳过某个库之前的询问、汇总、状态表 |
 | `internal/cutover`、`internal/status`、`internal/format`、`internal/cli` | lag 计算、状态输出和 JSON、数字格式、命令树、确认提示、`--database` 和 `run` 的规则 |
+
+### 临时服务器上的测试
+
+`internal/applier/addcolumn_pg_test.go` 通过真实的回放器回放手工构造的事务。只有当 `GOPHANT_TEST_PG` 给出一个用完即弃的 PostgreSQL 12 或更高版本、角色为 superuser 的连接串时才运行，否则跳过；它们在那里创建库 `gophant_it_s1`（充当 s1）和 `gophant_it_s3`（充当 s3），结束时删除。绝不要指向存有真实数据的服务器。
+
+命令见上面英文部分的代码块。
+
+覆盖内容（s1 新增的列，约 10 秒）：不带默认值的列，且第一条变更是 UPDATE；无主键表上带 `NOT NULL` 的常量默认值，只有旧行的值正确时，对旧行的 UPDATE 和 DELETE 才能找到它们；分区根表；批次顺序（列添加之前插入的行保持旧行的值，而不是后来的默认值）；不会被当成改名的生成列；改名会停止，且不改动 s3 和 `applied_lsn`；没有源库 catalog；回放器运行期间在 s3 上手工加的列；s3 上被占用的锁（`55P03`，可重试），以及同一批次中之后一条等待超过该超时的 INSERT；只能通过 s1 的 `search_path` 找到的类型；s3 无法接受的默认值（缺少序列）。
+
+变异检查（临时脚本，不在仓库中）：对新代码的 23 处故意修改（关闭功能、去掉防护、不先发送、没有锁超时或不复位、忽略旧行的值或从错误的关系读取、没有 `search_path`、没有 savepoint、没有回退、每种变更绕过列检查、没有传入源库、`55P03` 不算暂时性错误等）都至少被一个测试发现。
 
 ### 端到端测试
 
@@ -113,4 +135,4 @@ TLS connections, other PostgreSQL versions, large data volumes and throughput, a
 
 ### 未覆盖
 
-TLS 连接、其他 PostgreSQL 版本、大数据量和吞吐、s1 与 s3 编码或排序规则不同、多级分区表、`snapshot.skip_ddl = true`、扩展，以及使用没有二进制格式的列类型的表。s3 在 `sync` 运行期间关机、崩溃或被回退，以及槽失效，只做过手工检查（见 [operations.md](operations.md) 第 6 节）。多库模式最多用七个库运行过；未覆盖：locale provider 是 ICU 的库、UTF8 以外的编码，以及库多得多的集群。`devsync` 中断后续传（拷贝中和建索引时杀进程、连接断开、两次运行之间源库改动、中间源表被重写、`--full`、`--table`、两个运行拷同一张表、`chunk_mb: 0`、为空且从未同步过的目标表）只在两台本地 PostgreSQL 18 上手工检查过，没有自动化的端到端测试。
+s1 新增列用真实的可执行文件在两台本地 PostgreSQL 18 上运行过（旧的 v0.1.7 在该列处停止，v0.1.8 从该位点继续，然后在多库模式下跑了 [cdc_applier.md](cdc_applier.md) 中的各种情形，`verify` 恰好报告了带警告的那些表）；没有以 PostgreSQL 16 作为 s1 运行过（这台机器没有 PostgreSQL 16 的 `initdb`），也没有在 Docker 端到端测试中运行。TLS 连接、其他 PostgreSQL 版本、大数据量和吞吐、s1 与 s3 编码或排序规则不同、多级分区表、`snapshot.skip_ddl = true`、扩展，以及使用没有二进制格式的列类型的表。s3 在 `sync` 运行期间关机、崩溃或被回退，以及槽失效，只做过手工检查（见 [operations.md](operations.md) 第 6 节）。多库模式最多用七个库运行过；未覆盖：locale provider 是 ICU 的库、UTF8 以外的编码，以及库多得多的集群。`devsync` 中断后续传（拷贝中和建索引时杀进程、连接断开、两次运行之间源库改动、中间源表被重写、`--full`、`--table`、两个运行拷同一张表、`chunk_mb: 0`、为空且从未同步过的目标表）只在两台本地 PostgreSQL 18 上手工检查过，没有自动化的端到端测试。

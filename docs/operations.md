@@ -12,7 +12,7 @@ On s1 (PostgreSQL 16), with a DBA:
 2. `postgresql.conf`, reload is enough: `max_slot_wal_keep_size = '30GB'` (size it to 30-50% of the free disk; without it a stalled slot can fill the disk of s1) and `wal_sender_timeout = '5min'`.
 3. A dedicated role, and `pg_hba.conf` lines for both the database and `replication`.
 4. Create the publication only after `gophant precheck` shows no failure for `source.replica_identity`: as soon as a publication covers a table without usable replica identity, UPDATE and DELETE on that table fail on s1.
-5. Freeze the DDL of s1 from `snapshot` until the end of the cutover.
+5. Freeze the DDL of s1 from `snapshot` until the end of the cutover. Since v0.1.8 one change is allowed while `sync` streams: `ALTER TABLE ... ADD COLUMN`, which `sync` repeats on s3 ([cdc_applier.md](cdc_applier.md), "Columns added on s1"). Not during `snapshot`.
 
 ```sql
 CREATE ROLE gophant_repl WITH LOGIN REPLICATION PASSWORD '<strong password>';
@@ -99,6 +99,8 @@ Global flags: `-c/--config` (default `gophant.yaml`), `-d/--database <name>` (on
 | The copy finished, the post-data import failed | Fix the cause, run `gophant snapshot` again: only the post-data import is repeated. |
 | `sync` was stopped or killed | Start it again. It continues from `applied_lsn`; nothing is lost or applied twice. |
 | `sync` lost the connection | It reconnects by itself (1 s growing to 30 s). A permanent error (for example a constraint violation or schema drift) stops it with the reason. |
+| `sync` logs `the added column differs from s1` | s1 added a column that s3 could not copy exactly (volatile default, identity, generated, a default s3 cannot take). The stream goes on; the WARN line says what differs. Make the column the same on s3 and correct the old rows before the cutover; `gophant verify --force -d <db>` shows the tables that differ. |
+| `sync` stops with `schema drift ... renamed or replaced column` | A column was renamed or dropped and another added on s1. Rename, add or drop the columns on s3 so that they match s1, then start `sync` again. |
 | s3 was shut down, restarted or crashed | Start s3. A running `sync` retries by itself and continues; a stopped one is started again with `gophant sync`. Nothing is lost or applied twice. s1 keeps the WAL while s3 is down; the last question of section 6 says how long that is safe. |
 | `sync` says the slot is beyond the position of s3 | s3 lost state (a restore, a reset of `gophant_meta`). The missing WAL is gone: `gophant snapshot --restart`. |
 | `sync` says the slot is invalidated | `max_slot_wal_keep_size` was exceeded while `sync` was down. `gophant snapshot --restart`, and raise the limit or keep `sync` running. |
@@ -165,7 +167,7 @@ s1（PostgreSQL 16）上，由 DBA 操作：
 2. `postgresql.conf`，reload 即可：`max_slot_wal_keep_size = '30GB'`（按 s1 剩余磁盘的 30%-50% 设置；不设置时，停滞的槽可能写满 s1 的磁盘）和 `wal_sender_timeout = '5min'`。
 3. 专用角色，以及数据库和 `replication` 两类 `pg_hba.conf` 条目。
 4. 等 `gophant precheck` 中 `source.replica_identity` 没有 FAIL 之后再创建 publication：只要 publication 覆盖了没有可用 replica identity 的表，s1 上对该表的 UPDATE 和 DELETE 就会失败。
-5. 从 `snapshot` 开始到割接结束，冻结 s1 的 DDL。
+5. 从 `snapshot` 开始到割接结束，冻结 s1 的 DDL。从 v0.1.8 起，`sync` 运行期间允许一种变更：`ALTER TABLE ... ADD COLUMN`，`sync` 会在 s3 上重复执行（[cdc_applier.md](cdc_applier.md)，"s1 新增的列"）。`snapshot` 期间不允许。
 
 SQL 和 `pg_hba.conf` 的内容与英文版相同，见上面的代码块。
 
@@ -242,6 +244,8 @@ s3（PostgreSQL 18）上：一个编码和排序规则相同的空数据库；�
 | 拷贝完成但 post-data 导入失败 | 修复原因后再次运行 `gophant snapshot`：只会重复 post-data 导入。 |
 | `sync` 被停止或被 kill | 再次启动即可。它从 `applied_lsn` 继续，不丢也不会重复回放。 |
 | `sync` 断线 | 它会自行重连（间隔从 1 秒增长到 30 秒）。永久性错误（例如约束冲突、schema drift）会让它带着原因停止。 |
+| `sync` 日志出现 `the added column differs from s1` | s1 新增的列无法在 s3 上精确复制（易变默认值、identity、生成列、s3 无法接受的默认值）。流继续运行；WARN 行说明了哪里不同。割接前把 s3 上的列改成一样并改正旧行；`gophant verify --force -d <db>` 会显示不一致的表。 |
+| `sync` 以 `schema drift ... renamed or replaced column` 停止 | s1 上有列被改名，或删除一列后又加了另一列。在 s3 上改名、添加或删除列使其与 s1 一致，然后重新启动 `sync`。 |
 | s3 被关机、重启或崩溃 | 启动 s3。仍在运行的 `sync` 会自行重试并继续；已停止的用 `gophant sync` 再次启动。不丢也不会重复回放。s3 停机期间 s1 会保留 WAL，能停多久见第 6 节的最后一个问题。 |
 | `sync` 提示槽已超过 s3 的位点 | s3 丢失了状态（恢复备份、重置了 `gophant_meta`）。缺失的 WAL 已不存在：执行 `gophant snapshot --restart`。 |
 | `sync` 提示槽已失效 | `sync` 停止期间超过了 `max_slot_wal_keep_size`。执行 `gophant snapshot --restart`，并提高限制或让 `sync` 保持运行。 |

@@ -110,7 +110,7 @@ func (s *Syncer) runOnce(ctx context.Context) error {
 	progress.AdvanceWritten(start)
 
 	reader := cdc.NewReader(s.Cfg, progress, s.Logger)
-	app, err := applier.New(s.Cfg, progress, s.Logger)
+	app, err := applier.New(s.Cfg, s.Src, progress, s.Logger)
 	if err != nil {
 		return err
 	}
@@ -233,7 +233,8 @@ func (s *Syncer) watch(ctx context.Context, store *meta.Store, progress *cdc.Pro
 				"flushed_lsn", progress.Flushed().String(), "received_lsn", progress.Written().String(),
 				"in_flight_txs", progress.InFlight(),
 				"transactions", st.Txs.Load(), "batches", st.Batches.Load(),
-				"inserts", st.Inserts.Load(), "updates", st.Updates.Load(), "deletes", st.Deletes.Load(), "truncates", st.Truncates.Load())
+				"inserts", st.Inserts.Load(), "updates", st.Updates.Load(), "deletes", st.Deletes.Load(), "truncates", st.Truncates.Load(),
+				"columns_added", st.ColumnsAdded.Load())
 		}
 	}
 }
