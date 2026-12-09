@@ -67,6 +67,103 @@ func copyRecentSQL(tp TablePlan) (out, in string) {
 	return out, in
 }
 
+// sourceBlocksSQL reads, for the table named by $1 (quoted, schema-qualified), its file node, its
+// number of blocks and the block size of the server.
+const sourceBlocksSQL = `SELECT COALESCE(pg_relation_filenode($1::text::regclass), 0)::bigint,
+       pg_relation_size($1::text::regclass) / current_setting('block_size')::bigint,
+       current_setting('block_size')::bigint`
+
+// copyBlocksSQL builds streaming COPY statements for the rows stored in source blocks [from, to) of a
+// table (to < 0: from block from to the end). A ctid range is read with a TID range scan, so every
+// chunk reads only its own blocks. ONLY keeps the rows of inheritance children out, as COPY of a
+// table does.
+func copyBlocksSQL(t catalog.Table, from, to int64) (out, in string) {
+	f := copyFormat(t)
+	names := t.ColumnNames()
+	where := fmt.Sprintf("ctid >= '(%d,0)'::tid", from)
+	if to >= 0 {
+		where += fmt.Sprintf(" AND ctid < '(%d,0)'::tid", to)
+	}
+	query := fmt.Sprintf("SELECT %s FROM ONLY %s WHERE %s", quotedColumnList(names), t.Quoted(), where)
+	out = fmt.Sprintf("COPY (%s) TO STDOUT (FORMAT %s)", query, f)
+	in = fmt.Sprintf("COPY %s%s FROM STDIN (FORMAT %s)", t.Quoted(), parenColumnList(names), f)
+	return out, in
+}
+
+// pkColumnDetails returns the primary key columns of t in key order.
+func pkColumnDetails(t TableDetail) []ColumnDetail {
+	out := make([]ColumnDetail, 0, len(t.PKColumns))
+	for _, name := range t.PKColumns {
+		if c, ok := t.ColumnByName(name); ok {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func columnNames(cols []ColumnDetail) []string {
+	out := make([]string, len(cols))
+	for i, c := range cols {
+		out[i] = c.Name
+	}
+	return out
+}
+
+// duplicateKeysSQL selects, as text, every primary key value that the table holds more than once.
+func duplicateKeysSQL(t catalog.Table, pk []ColumnDetail) string {
+	casts := make([]string, len(pk))
+	for i, c := range pk {
+		casts[i] = pg.Ident(c.Name) + "::text"
+	}
+	return fmt.Sprintf("SELECT %s FROM ONLY %s GROUP BY %s HAVING count(*) > 1",
+		strings.Join(casts, ", "), t.Quoted(), quotedColumnList(columnNames(pk)))
+}
+
+// deleteKeysSQL builds a DELETE of every row whose primary key is one of keys (text values in key
+// column order). The keys are passed as one text array per key column.
+func deleteKeysSQL(t catalog.Table, pk []ColumnDetail, keys [][]string) (string, []any) {
+	casts := make([]string, len(pk))
+	arrays := make([]string, len(pk))
+	aliases := make([]string, len(pk))
+	args := make([]any, len(pk))
+	for i, c := range pk {
+		alias := "c" + strconv.Itoa(i+1)
+		aliases[i] = alias
+		casts[i] = "k." + alias + "::" + c.TypeName
+		arrays[i] = "$" + strconv.Itoa(i+1) + "::text[]"
+		col := make([]string, len(keys))
+		for j, k := range keys {
+			col[j] = k[i]
+		}
+		args[i] = col
+	}
+	sql := fmt.Sprintf("DELETE FROM ONLY %s WHERE (%s) IN (SELECT %s FROM unnest(%s) AS k(%s))",
+		t.Quoted(), quotedColumnList(columnNames(pk)), strings.Join(casts, ", "),
+		strings.Join(arrays, ", "), strings.Join(aliases, ", "))
+	return sql, args
+}
+
+// copyKeysSQL builds streaming COPY statements for the rows whose primary key is one of keys. COPY
+// takes no parameters, so the keys are written as literals; the source session runs with
+// standard_conforming_strings on, which quoteLiteral relies on.
+func copyKeysSQL(t catalog.Table, pk []ColumnDetail, keys [][]string) (out, in string) {
+	f := copyFormat(t)
+	names := t.ColumnNames()
+	rows := make([]string, len(keys))
+	for j, k := range keys {
+		vals := make([]string, len(pk))
+		for i, c := range pk {
+			vals[i] = quoteLiteral(k[i]) + "::" + c.TypeName
+		}
+		rows[j] = "(" + strings.Join(vals, ", ") + ")"
+	}
+	query := fmt.Sprintf("SELECT %s FROM ONLY %s WHERE (%s) IN (VALUES %s)",
+		quotedColumnList(names), t.Quoted(), quotedColumnList(columnNames(pk)), strings.Join(rows, ", "))
+	out = fmt.Sprintf("COPY (%s) TO STDOUT (FORMAT %s)", query, f)
+	in = fmt.Sprintf("COPY %s%s FROM STDIN (FORMAT %s)", t.Quoted(), parenColumnList(names), f)
+	return out, in
+}
+
 // copyDeltaSQL builds streaming COPY statements that read rows with order_column >= watermark from
 // source into a temporary staging table on target. quotedWatermark must be produced by PostgreSQL's
 // quote_literal() or quoteLiteral().

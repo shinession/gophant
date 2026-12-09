@@ -57,7 +57,8 @@ func Run(ctx context.Context, cfg *config.Config, logger *slog.Logger, out io.Wr
 	}
 	defer dstAdmin.Close()
 
-	if err := checkClusterPrereqs(ctx, cfg, srcAdmin, dstAdmin, logger); err != nil {
+	srcMajor, err := checkClusterPrereqs(ctx, cfg, srcAdmin, dstAdmin, logger)
+	if err != nil {
 		return err
 	}
 
@@ -153,7 +154,7 @@ func Run(ctx context.Context, cfg *config.Config, logger *slog.Logger, out io.Wr
 			defer func() { <-sem }()
 
 			var dbBuf bytes.Buffer
-			stats, err := executeDatabase(ctx, cfg, srcAdmin, dstAdmin, pdb.target, pdb.plan, planOpts, &dbBuf)
+			stats, err := executeDatabase(ctx, cfg, srcAdmin, dstAdmin, pdb.target, pdb.plan, planOpts, srcMajor, &dbBuf)
 			outMu.Lock()
 			if dbBuf.Len() > 0 {
 				if cfg.Databases.Auto {
@@ -169,8 +170,8 @@ func Run(ctx context.Context, cfg *config.Config, logger *slog.Logger, out io.Wr
 				outcomes[idx] = outcome{name: pdb.target.name, err: err}
 				return
 			}
-			note := fmt.Sprintf("ok (created=%d rebuilt=%d refreshed=%d inc=%d dropped=%d, rows=%s pruned=%s)",
-				stats.TablesCreated, stats.TablesRebuilt, stats.TablesRefreshed, stats.TablesIncremental, stats.TablesDropped,
+			note := fmt.Sprintf("ok (created=%d rebuilt=%d resumed=%d refreshed=%d inc=%d dropped=%d, rows=%s pruned=%s)",
+				stats.TablesCreated, stats.TablesRebuilt, stats.TablesResumed, stats.TablesRefreshed, stats.TablesIncremental, stats.TablesDropped,
 				format.Int(stats.RowsCopied), format.Int(stats.RowsPruned))
 			outcomes[idx] = outcome{name: pdb.target.name, note: note}
 		}(i, item)
@@ -296,6 +297,7 @@ func planDatabase(ctx context.Context, t dbTarget, targetExists bool, availExts 
 		dstTables   []TableDetail
 		dstNonTable *NonTableObjects
 		metaRecords map[string]TableRecord
+		progress    map[string]ProgressRecord
 	)
 	if targetExists {
 		dstPool, err := newTargetPool(ctx, t.cfg.Target.DSN, "gophant-devsync-plan", 2)
@@ -312,20 +314,65 @@ func planDatabase(ctx context.Context, t dbTarget, targetExists bool, availExts 
 		if err != nil {
 			return nil, "", err
 		}
-		metaRecords, err = NewMetaStore(t.cfg.Target.MetaSchema).List(ctx, dstPool)
+		store := NewMetaStore(t.cfg.Target.MetaSchema)
+		metaRecords, err = store.List(ctx, dstPool)
 		if err != nil {
+			return nil, "", err
+		}
+		progress, err = store.ListProgress(ctx, dstPool)
+		if err != nil {
+			return nil, "", err
+		}
+		if err := markEmptyTargets(ctx, dstPool, srcTables, dstTables, metaRecords, opts.OnlyTables); err != nil {
 			return nil, "", err
 		}
 	} else {
 		metaRecords = make(map[string]TableRecord)
+		progress = make(map[string]ProgressRecord)
 	}
 
-	plan := BuildDBPlan(t.name, &t.cfg.DevSync, srcTables, dstTables, metaRecords, srcNonTable, dstNonTable, targetExists, availExts, opts)
+	plan := BuildDBPlan(t.name, &t.cfg.DevSync, srcTables, dstTables, metaRecords, progress, srcNonTable, dstNonTable, targetExists, availExts, opts)
 	plan.SourceStage = srcStage
 	if len(plan.Tables) == 0 && len(opts.OnlyTables) > 0 {
 		return nil, "no matching table in --table", nil
 	}
 	return plan, "", nil
+}
+
+// markEmptyTargets sets Empty on every target table that this run may copy, that has no
+// devsync_tables record and that holds no rows. Such a table (for example one that an interrupted
+// run of an older version created but did not fill) has nothing to lose and is copied like a new
+// table. Tables with a record are not read.
+func markEmptyTargets(
+	ctx context.Context,
+	q pg.Querier,
+	srcTables, dstTables []TableDetail,
+	metaRecords map[string]TableRecord,
+	only []string,
+) error {
+	onSource := make(map[string]bool, len(srcTables))
+	for _, st := range srcTables {
+		onSource[st.Table.FullName()] = true
+	}
+	for i := range dstTables {
+		t := dstTables[i].Table
+		name := t.FullName()
+		if !t.IsPhysical() || !onSource[name] {
+			continue
+		}
+		if _, ok := metaRecords[name]; ok {
+			continue
+		}
+		if len(only) > 0 && !slices.Contains(only, name) {
+			continue
+		}
+		var empty bool
+		if err := q.QueryRow(ctx, "SELECT NOT EXISTS (SELECT 1 FROM ONLY "+t.Quoted()+")").Scan(&empty); err != nil {
+			return fmt.Errorf("check whether target table %s is empty: %w", name, err)
+		}
+		dstTables[i].Empty = empty
+	}
+	return nil
 }
 
 func executeDatabase(
@@ -335,6 +382,7 @@ func executeDatabase(
 	t dbTarget,
 	plan *DBPlan,
 	planOpts PlanOptions,
+	srcMajor int,
 	out io.Writer,
 ) (DBStats, error) {
 	if !plan.TargetExists {
@@ -359,12 +407,13 @@ func executeDatabase(
 	defer dstPool.Close()
 
 	syncer := &DBSyncer{
-		Cfg:      t.cfg,
-		Src:      srcPool,
-		Dst:      dstPool,
-		Logger:   t.logger,
-		Out:      out,
-		PlanOpts: planOpts,
+		Cfg:         t.cfg,
+		Src:         srcPool,
+		Dst:         dstPool,
+		Logger:      t.logger,
+		Out:         out,
+		PlanOpts:    planOpts,
+		SourceMajor: srcMajor,
 	}
 	return syncer.Run(ctx, plan)
 }
@@ -425,18 +474,20 @@ FROM pg_database d WHERE d.datname = $1`, name).Scan(&row)
 	return nil
 }
 
-func checkClusterPrereqs(ctx context.Context, cfg *config.Config, src, dst *pgxpool.Pool, logger *slog.Logger) error {
+// checkClusterPrereqs checks the server versions and the client tools and returns the major version
+// of the source server.
+func checkClusterPrereqs(ctx context.Context, cfg *config.Config, src, dst *pgxpool.Pool, logger *slog.Logger) (int, error) {
 	srcVer, err := pg.ServerVersionNum(ctx, src)
 	if err != nil {
-		return fmt.Errorf("source version: %w", err)
+		return 0, fmt.Errorf("source version: %w", err)
 	}
 	dstVer, err := pg.ServerVersionNum(ctx, dst)
 	if err != nil {
-		return fmt.Errorf("target version: %w", err)
+		return 0, fmt.Errorf("target version: %w", err)
 	}
 	srcMajor, dstMajor := srcVer/10000, dstVer/10000
 	if dstMajor < srcMajor {
-		return fmt.Errorf("target PostgreSQL %d is older than source PostgreSQL %d", dstMajor, srcMajor)
+		return 0, fmt.Errorf("target PostgreSQL %d is older than source PostgreSQL %d", dstMajor, srcMajor)
 	}
 	for _, tool := range []struct {
 		name, bin string
@@ -446,14 +497,14 @@ func checkClusterPrereqs(ctx context.Context, cfg *config.Config, src, dst *pgxp
 	} {
 		ver, err := toolMajorVersion(ctx, tool.bin)
 		if err != nil {
-			return fmt.Errorf("tools.%s_bin (%s) is not usable: %w", tool.name, tool.bin, err)
+			return 0, fmt.Errorf("tools.%s_bin (%s) is not usable: %w", tool.name, tool.bin, err)
 		}
 		if ver < srcMajor {
-			return fmt.Errorf("%s is version %d, older than source PostgreSQL %d", filepath.Base(tool.bin), ver, srcMajor)
+			return 0, fmt.Errorf("%s is version %d, older than source PostgreSQL %d", filepath.Base(tool.bin), ver, srcMajor)
 		}
 	}
 	logger.Info("cluster prerequisites ok", "source_pg", srcMajor, "target_pg", dstMajor)
-	return nil
+	return srcMajor, nil
 }
 
 var toolVersionPattern = regexp.MustCompile(`\b(\d+)(?:\.\d+)?\b`)
@@ -493,12 +544,10 @@ func newReadOnlyPool(ctx context.Context, cfg *config.Config, dsn, appName strin
 }
 
 func newTargetPool(ctx context.Context, dsn, appName string, maxConns int32) (*pgxpool.Pool, error) {
-	cc, err := pg.ParseConfig(dsn, appName)
+	cc, err := targetConnConfigFor(dsn, appName)
 	if err != nil {
-		return nil, fmt.Errorf("target: %w", err)
+		return nil, err
 	}
-	cc.RuntimeParams["datestyle"] = "ISO"
-	cc.RuntimeParams["timezone"] = "UTC"
 	pc, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("parse target connection string %s: %w", pg.Redact(dsn), err)

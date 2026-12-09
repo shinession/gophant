@@ -19,6 +19,11 @@ const (
 	ActionTruncateCopy Action = "truncate+copy"
 	ActionIncremental  Action = "incremental"
 	ActionDrop         Action = "drop"
+	// ActionResume continues a chunked full copy that an earlier run left unfinished.
+	ActionResume Action = "resume"
+	// ActionFinish creates the missing indexes and constraints of a table whose rows an earlier run
+	// copied completely; no row is copied again.
+	ActionFinish Action = "finish"
 )
 
 // ProblemKind classifies why a large table failed pre-flight validation.
@@ -62,6 +67,8 @@ type TablePlan struct {
 	Target       TableDetail
 	Meta         TableRecord
 	HasMeta      bool
+	Progress     ProgressRecord
+	HasProgress  bool
 	Mode         string // ModeFull | ModeRecent
 	MaxRows      int64
 	OrderColumn  string
@@ -72,6 +79,10 @@ type TablePlan struct {
 	Reason       string
 	Diff         TableDiff
 	Problem      *TableProblem
+	// FillEmpty marks a full copy (ActionTruncateCopy) into an existing target table that is empty
+	// and has no devsync_tables record, for example one left behind by an interrupted run of an
+	// older version. It is copied like a new table: in chunks, and resumable.
+	FillEmpty bool
 }
 
 // FullName returns schema.table.
@@ -128,6 +139,7 @@ func BuildDBPlan(
 	srcTables []TableDetail,
 	dstTables []TableDetail,
 	metaRecords map[string]TableRecord,
+	progress map[string]ProgressRecord,
 	srcNonTable *NonTableObjects,
 	dstNonTable *NonTableObjects,
 	targetExists bool,
@@ -185,25 +197,33 @@ func BuildDBPlan(
 			continue
 		}
 
-		tp := planOneTable(dbName, cfg, st, dstMap, metaRecords, plan.FreshTarget, opts.Full)
+		tp := planOneTable(dbName, cfg, st, dstMap, metaRecords, progress, plan.FreshTarget, opts.Full)
 		if tp.Problem != nil {
 			plan.Problems = append(plan.Problems, *tp.Problem)
 		}
 		plan.Tables = append(plan.Tables, tp)
 	}
 
-	// Tables previously synced by devsync that no longer exist on source.
+	// Tables previously synced (or partly copied) by devsync that no longer exist on source.
 	if !plan.FreshTarget && cfg.DropsRemovedTables() {
 		var dropped []TableRecord
-		for name, rec := range metaRecords {
+		consider := func(name string, rec TableRecord) {
 			if srcNames[name] {
-				continue
+				return
 			}
 			if len(onlySet) > 0 && !onlySet[name] {
-				continue
+				return
 			}
 			if _, existsOnDst := dstMap[name]; existsOnDst {
 				dropped = append(dropped, rec)
+			}
+		}
+		for name, rec := range metaRecords {
+			consider(name, rec)
+		}
+		for name, pr := range progress {
+			if _, ok := metaRecords[name]; !ok {
+				consider(name, TableRecord{Schema: pr.Schema, Name: pr.Name})
 			}
 		}
 		slices.SortFunc(dropped, func(a, b TableRecord) int { return strings.Compare(a.FullName(), b.FullName()) })
@@ -227,6 +247,7 @@ func planOneTable(
 	src TableDetail,
 	dstMap map[string]TableDetail,
 	metaRecords map[string]TableRecord,
+	progress map[string]ProgressRecord,
 	freshTarget bool,
 	forceFull bool,
 ) TablePlan {
@@ -243,6 +264,10 @@ func planOneTable(
 	if mr, ok := metaRecords[full]; ok {
 		tp.HasMeta = true
 		tp.Meta = mr
+	}
+	if pr, ok := progress[full]; ok {
+		tp.HasProgress = true
+		tp.Progress = pr
 	}
 
 	// 1. Determine sync mode and resolve order column for large tables.
@@ -266,7 +291,17 @@ func planOneTable(
 		}
 	default:
 		tp.Diff = DiffTable(src, tp.Target)
-		if tp.Diff.StructChanged {
+		if tp.HasProgress && !forceFull && tp.Mode == ModeFull && canResume(src, tp.Target, tp.Progress) {
+			if tp.Progress.DataDone {
+				tp.Action = ActionFinish
+				tp.Reason = fmt.Sprintf("an earlier run copied all %s rows: create the missing indexes and constraints",
+					format.Int(tp.Progress.RowsCopied))
+			} else {
+				tp.Action = ActionResume
+				tp.Reason = fmt.Sprintf("continue the interrupted copy at source block %s (%s rows copied before)",
+					format.Int(tp.Progress.NextBlock), format.Int(tp.Progress.RowsCopied))
+			}
+		} else if tp.Diff.StructChanged {
 			tp.Action = ActionRebuild
 			tp.Reason = strings.Join(tp.Diff.StructReasons, "; ")
 		} else if tp.Mode == ModeFull {
@@ -274,6 +309,11 @@ func planOneTable(
 			tp.Reason = "small table full refresh"
 			if rule.Full {
 				tp.Reason = "configured full refresh"
+			}
+			if !tp.HasMeta && tp.Target.Empty {
+				// No rows to lose: copy it like a new table (in chunks, resumable).
+				tp.FillEmpty = true
+				tp.Reason = "the target table is empty and was never synced: copy it like a new table"
 			}
 			if tp.Diff.HasIndexOrTriggerChanges() {
 				tp.Reason += " + " + tp.Diff.Summary()
@@ -311,6 +351,40 @@ func planOneTable(
 	}
 
 	return tp
+}
+
+// canResume reports whether the rows that an earlier run copied into dst can be kept and the copy
+// continued: the progress row belongs to this very target table, the source structure is the one the
+// copy started with, and dst still has the pre-data structure of src. Indexes and constraints that
+// dst lacks are expected (they are created after the rows); a constraint that dst has and src does not
+// have, or has with another definition, is not.
+func canResume(src, dst TableDetail, pr ProgressRecord) bool {
+	if pr.SchemaHash != StructureHash(src) {
+		return false
+	}
+	if pr.TargetOID != 0 && pr.TargetOID != dst.Table.OID {
+		return false
+	}
+	if src.Table.Kind != dst.Table.Kind || src.Table.Persistence != dst.Table.Persistence ||
+		src.PartKey != dst.PartKey || src.PartBound != dst.PartBound {
+		return false
+	}
+	changed := false
+	diffColumns(src.Columns, dst.Columns, func(string) { changed = true })
+	if changed {
+		return false
+	}
+	srcCons := make(map[string]ConstraintDef, len(src.Constraints))
+	for _, c := range src.Constraints {
+		srcCons[c.Name] = c
+	}
+	for _, c := range dst.Constraints {
+		sc, ok := srcCons[c.Name]
+		if !ok || sc.Type != c.Type || sc.Def != c.Def {
+			return false
+		}
+	}
+	return true
 }
 
 func resolveOrderColumn(dbName string, cfg *config.DevSync, src TableDetail, rule config.DevSyncTableRule, hasRule bool, tp *TablePlan) {
@@ -409,13 +483,15 @@ func PrintPlans(w io.Writer, plans []*DBPlan, maxRows int64, dryRun bool) {
 	var largeRows []TablePlan
 
 	for _, p := range plans {
-		var createN, rebuildN, truncN, incN, dropN, largeN int
+		var createN, rebuildN, resumeN, truncN, incN, dropN, largeN int
 		for _, t := range p.Tables {
 			switch t.Action {
 			case ActionCreate:
 				createN++
 			case ActionRebuild:
 				rebuildN++
+			case ActionResume, ActionFinish:
+				resumeN++
 			case ActionTruncateCopy:
 				truncN++
 			case ActionIncremental:
@@ -435,8 +511,8 @@ func PrintPlans(w io.Writer, plans []*DBPlan, maxRows int64, dryRun bool) {
 		} else if p.FreshTarget {
 			dbState = "fresh db"
 		}
-		fmt.Fprintf(w, "\nDatabase %s (%s): %d table(s) [create=%d, rebuild=%d, refresh=%d, incremental=%d, drop=%d, large=%d]\n",
-			p.Database, dbState, len(p.Tables), createN, rebuildN, truncN, incN, dropN, largeN)
+		fmt.Fprintf(w, "\nDatabase %s (%s): %d table(s) [create=%d, rebuild=%d, resume=%d, refresh=%d, incremental=%d, drop=%d, large=%d]\n",
+			p.Database, dbState, len(p.Tables), createN, rebuildN, resumeN, truncN, incN, dropN, largeN)
 
 		if p.SourceStage == "SNAPSHOT" {
 			fmt.Fprintf(w, "  WARN: source gophant_meta.sync_state is in stage SNAPSHOT (indexes on s3 may be incomplete)\n")
@@ -453,7 +529,8 @@ func PrintPlans(w io.Writer, plans []*DBPlan, maxRows int64, dryRun bool) {
 				len(p.NonTable.DropViews), len(p.NonTable.DropMatViews), len(p.NonTable.DropRoutines))
 		}
 		for _, t := range p.Tables {
-			if t.Action == ActionRebuild || t.Action == ActionDrop || t.Diff.HasIndexOrTriggerChanges() {
+			if t.Action == ActionRebuild || t.Action == ActionDrop || t.Action == ActionResume || t.Action == ActionFinish ||
+				t.FillEmpty || t.Diff.HasIndexOrTriggerChanges() {
 				fmt.Fprintf(w, "  %-13s %-35s  %s\n", string(t.Action), t.FullName(), t.Reason)
 			}
 		}

@@ -68,6 +68,11 @@ devsync:
   vacuum_after_prune: true
   # Optional statement timeout on source read queries (e.g. "10m"; "0" disables it).
   source_statement_timeout: "0"
+  # A table copied in full into a new or rebuilt target table is copied and committed in chunks of
+  # this many megabytes of source table data. If the run is interrupted, the next run continues after
+  # the last committed chunk instead of copying the table again. 0 copies such a table in one
+  # transaction (no resume inside the table).
+  chunk_mb: 256
   # Per-table overrides for large tables (exact names, no wildcards).
   # Key may be "database.schema.table" (takes precedence) or "schema.table".
   tables:

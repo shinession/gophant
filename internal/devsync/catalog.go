@@ -40,6 +40,9 @@ type TableDetail struct {
 	// LeadingBTree maps column name -> names of valid non-partial B-tree indexes whose leading key
 	// is that column.
 	LeadingBTree map[string][]string
+	// Empty is set on a target table that holds no rows. Only the target tables without a
+	// devsync_tables record are checked (markEmptyTargets); it is false for every other table.
+	Empty bool
 }
 
 // ColumnByName looks up one column of the table.

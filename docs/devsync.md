@@ -25,6 +25,7 @@
    - Creates the target database when missing and `databases.create_target: true` (omitting `OWNER` when `devsync.no_owner: true`).
    - Dumps the schema (`pg_dump --schema-only --format=custom --no-owner --no-privileges --exclude-schema=gophant_meta`).
    - Restores `pre-data`, streams all tables concurrently (`devsync.workers`) with binary `COPY` (automatic text fallback for non-portable types; small tables in full, large tables `ORDER BY <order_col> DESC LIMIT <max_rows>`), restores `post-data`, records table state and source watermarks in `<target.meta_schema>.devsync_tables`, and synchronizes sequences.
+   - A table copied in full into a new, rebuilt or empty never-synced target table is copied in chunks of `devsync.chunk_mb` megabytes, so an interrupted run can be resumed (see [Resuming an interrupted run](#resuming-an-interrupted-run)).
 
 3. **Subsequent syncs on an existing target database (incremental + DDL diff).**
    - **Dropped tables**: when `devsync.drop_removed_tables: true`, tables recorded in `devsync_tables` that no longer exist on source are dropped on target (`DROP TABLE ... CASCADE`). Local developer-created tables not recorded in `devsync_tables` are never dropped.
@@ -38,6 +39,19 @@
      - Otherwise, streams the delta into a transaction-scoped `TEMP` staging table, merges via `INSERT ... ON CONFLICT (<pk>) DO UPDATE` (using `OVERRIDING SYSTEM VALUE` for `GENERATED ALWAYS AS IDENTITY` and `DO NOTHING` when all copyable columns are PK), prunes rows older than the `max_rows`-th newest row (breaking timestamp ties deterministically by PK), updates `devsync_tables` in the same transaction, and runs non-blocking `VACUUM` so dead tuple space is reused.
    - **Sequences**: synchronized after data sync when `devsync.sync_sequences: true`.
 
+### Resuming an interrupted run
+
+A run that stops part-way (the process is killed, the computer sleeps, the network or a server goes away) is continued by running the same command again. Nothing has to be cleaned up first.
+
+- **What is resumable.** A table that is copied in full (every table below `devsync.max_rows`, and every table with `full: true`) into a new or rebuilt target table, or into an existing target table that is empty and has no record in `devsync_tables`. Such an empty table is typically one that an interrupted run of an older version created but did not fill; the plan lists it as `truncate+copy` with the reason "the target table is empty and was never synced". (A target table that lacks a primary key or another constraint of the source table is rebuilt anyway, and therefore also copied in chunks.) The copy is split into chunks of `devsync.chunk_mb` megabytes of the source table (default 256) by physical position: `ctid` ranges read with a TID range scan, so the source table is read exactly once and a table without a primary key resumes as well. The size-capped copy of a large table (`ORDER BY ... LIMIT max_rows`) and the refresh of a table that already holds data (`TRUNCATE` + `COPY`) stay in one transaction: an interrupted refresh leaves the old rows in place and is repeated as a whole.
+- **Progress.** Every chunk commits on target together with its row in `<target.meta_schema>.devsync_progress` (source block reached, rows copied), so the progress always describes exactly the rows the target table holds. An interrupted run loses at most the chunk in flight. A whole-database run registers all its chunked tables before the first row moves, so tables it never reached are also continued instead of being dropped and created again.
+- **What the next run does.** The plan shows `resume` (continue at the first block not copied yet) or `finish` (all rows are there, only indexes and constraints are missing; no row is copied again) for such tables. Indexes, constraints and triggers are created once all rows are in, and then the progress rows are removed. An automatic retry after a lost connection inside the same run continues the same way, and every chunk committed before the failure gives the table its retries back.
+- **One snapshot per run.** All chunks of one run are read in one `REPEATABLE READ READ ONLY` transaction, as before. Rows copied by different runs come from different snapshots. A row updated on source between two runs can therefore be on target twice (the old version copied by the first run, the new version by a later one). Before the copy of a resumed table is marked complete, every primary key that occurs more than once is removed and its current row is copied again from source. This check reads the whole target table once (a few minutes for a table of about 100 million rows) and runs only for tables whose copy was actually resumed.
+- **When a table starts over.** The copy of a table starts again from its first block when the source structure differs from the one the copy began with, the target table was dropped and created again (another OID), the target table no longer holds the rows already copied, or the source table was rewritten in between (`VACUUM FULL`, `CLUSTER`, `TRUNCATE`: new file node, new row positions). `--full` gives up all progress and copies the selected tables again from the start.
+- **Two runs at once.** Each chunk only commits if the progress row is still where the run found it. A second `devsync` copying the same table stops with "the copy progress was changed by another devsync run" and leaves no rows behind.
+- **Sessions of a killed run.** Every devsync session asks the server for TCP keepalive (`tcp_keepalives_idle = 60`, `tcp_keepalives_interval = 10`). When gophant is killed or its computer sleeps or loses the network, the server ends the orphaned session, and releases its locks and its source snapshot, within about three minutes instead of the operating system default of two hours. A new run started before then waits for those locks.
+- `devsync.chunk_mb: 0` copies a new table in one transaction again (no resume inside the table); a copy that is already in progress is then finished in one go.
+
 ### Coexistence with an active `s1 -> s3` migration
 
 - All source connections set `default_transaction_read_only = on` and use `application_name = gophant-devsync`.
@@ -50,7 +64,7 @@
 gophant devsync -c devsync.yaml                     # sync single DB or all discovered DBs
 gophant devsync -c devsync.yaml -d appdb            # limit to selected DB(s) (databases.auto: true)
 gophant devsync -c devsync.yaml --dry-run           # validate & print plan without modifying target
-gophant devsync -c devsync.yaml --full              # force full reload (ignore incremental watermarks)
+gophant devsync -c devsync.yaml --full              # force full reload (ignore incremental watermarks and resume progress)
 gophant devsync -c devsync.yaml --table public.foo  # sync only specific schema.table(s), repeatable
 ```
 
@@ -73,12 +87,14 @@ See [configs/devsync.example.yaml](../configs/devsync.example.yaml) for the comp
 | `devsync.drop_removed_tables` | `true` | Drop target tables previously tracked by `devsync` that no longer exist on source. |
 | `devsync.vacuum_after_prune` | `true` | Run non-blocking `VACUUM` after pruning old rows of a large table. |
 | `devsync.source_statement_timeout` | `"0"` | Optional `statement_timeout` on source read connections (`"0"` disables it). |
+| `devsync.chunk_mb` | `256` | Megabytes of source table data copied and committed at a time when a table is copied in full into a new or rebuilt target table, or into an empty target table without a `devsync_tables` record; an interrupted run resumes after the last committed chunk. `0` copies such a table in one transaction. |
 
 ### Known limitations
 
 - Large-table incremental sync is based on `order_column >= watermark`: physical `DELETE`s on source and local developer edits to older rows that were not updated on source are not detected until `--full` is run.
 - Foreign keys pointing from an unpruned table to pruned older rows of a large table are not relaxed automatically (recreate or omit them if foreign keys are introduced on capped tables).
 - Cross-table consistency on source is per-table (no global exported snapshot, intentionally avoiding a replication slot on source).
+- A resumed table combines the snapshots of several runs. Rows changed on source while the run was interrupted are handled as follows: an updated row that ended up twice is replaced by its current version (see above), but a row deleted on source from the part that was already copied stays on target, a row updated on source whose new version stays in that part keeps its old values on target, and a row inserted into, or moved by an update into, that part is missing. The tables of a typical insert-mostly database are hardly affected; a later refresh run copies such a table exactly.
 
 ---
 
@@ -109,6 +125,7 @@ See [configs/devsync.example.yaml](../configs/devsync.example.yaml) for the comp
    - 目标库不存在且 `databases.create_target: true` 时自动建库（`devsync.no_owner: true` 时不指定 `OWNER`）。
    - 导出表结构（`pg_dump --schema-only --format=custom --no-owner --no-privileges --exclude-schema=gophant_meta`）。
    - 恢复 `pre-data`，按 `devsync.workers` 并发流式二进制 `COPY`（不可移植类型自动回退文本；小表全量，大表 `ORDER BY <order_col> DESC LIMIT <max_rows>`），再恢复 `post-data`，在开发机的 `<target.meta_schema>.devsync_tables` 记录每张表状态与源库水位线，最后同步序列。
+   - 全量拷入新建、重建或为空且从未同步过的目标表时，按 `devsync.chunk_mb` MB 分段拷贝，运行中断后可以续传（见[中断后续传](#中断后续传)）。
 
 3. **开发机已有库的后续同步（增量刷新 + DDL Diff）。**
    - **源库已删的表**：`devsync.drop_removed_tables: true` 时，自动删除开发机上 `devsync_tables` 已记录但源库已不存在的表（`DROP TABLE ... CASCADE`）。开发者自己在开发机新建、未登记在 `devsync_tables` 中的本地表绝不会被删。
@@ -121,6 +138,19 @@ See [configs/devsync.example.yaml](../configs/devsync.example.yaml) for the comp
      - 若增量 `>= max_rows`（落后过多）或开发机表估算行数 `> 2 * max_rows`，自动回退为单事务 `TRUNCATE ONLY` + `COPY` 最新 `max_rows` 行以回收空间并避免超大合并。
      - 否则流式 `COPY` 增量到事务级 `TEMP` 暂存表，通过 `INSERT ... ON CONFLICT (<pk>) DO UPDATE` 合并（对 `GENERATED ALWAYS AS IDENTITY` 自动加 `OVERRIDING SYSTEM VALUE`，全列为主键时使用 `DO NOTHING`），按 `(order_column DESC, pk DESC)` 截断删除超出 `max_rows` 的更早数据，同事务更新 `devsync_tables`，提交后执行非阻塞 `VACUUM` 复用磁盘空间。
    - **序列同步**：`devsync.sync_sequences: true` 时在数据同步后自动同步所有序列。
+
+### 中断后续传
+
+运行中途停止（进程被杀、电脑休眠、网络或服务器断开）后，再执行同一条命令即可接着做，不需要先清理任何东西。
+
+- **哪些能续传。** 全量拷贝的表（所有低于 `devsync.max_rows` 的表，以及配置了 `full: true` 的表），拷入新建或重建的目标表，或拷入已存在、为空且在 `devsync_tables` 中没有记录的目标表。这种空表通常是旧版本中断的运行建好了但没来得及拷数据的表；计划里显示为 `truncate+copy`，原因是 "the target table is empty and was never synced"。（目标表缺少源表的主键或其他约束时，本来就会重建，所以也是分段拷贝。）拷贝按物理位置分段，每段是源表的 `devsync.chunk_mb` MB 数据（默认 256）：用 TID range scan 读取 `ctid` 范围，所以源表只读一遍，没有主键的表也能续传。大表限流拷贝（`ORDER BY ... LIMIT max_rows`）和已有数据的表的刷新（`TRUNCATE` + `COPY`）仍在一个事务里：刷新中断时旧数据保持原样，下次整表重做。
+- **进度。** 每一段在开发机上和它在 `<target.meta_schema>.devsync_progress` 中的进度行（拷到的源表块号、已拷行数）在同一个事务里提交，所以进度总是准确对应目标表里的行。中断最多丢掉正在拷的那一段。整库运行会在拷第一行之前登记所有分段拷贝的表，所以还没轮到的表下次也是接着做，而不是先删表再重建。
+- **下次运行做什么。** 计划里这类表显示为 `resume`（从第一个未拷的块继续）或 `finish`（行已全部拷完，只差索引和约束，不再拷任何行）。所有行拷完后建索引、约束和触发器，然后删除进度行。同一次运行中断线后的自动重试也按同样方式继续；失败前已提交过分段的表，重试次数重新计算。
+- **每次运行一个快照。** 同一次运行的所有分段仍在一个 `REPEATABLE READ READ ONLY` 事务里读取，和以前一样。不同次运行拷的行来自不同的快照。两次运行之间源库更新过的行可能在开发机上出现两次（第一次运行拷了旧版本，后一次运行拷了新版本）。续传过的表在标记为完成之前，会删除所有重复出现的主键，再从源库重拷这些主键的当前行。这个检查会把目标表完整读一遍（约 1 亿行的表需要几分钟），只对确实续传过的表执行。
+- **何时整表重来。** 以下情况该表从第一个块重新拷：源表结构和开始拷贝时不同；目标表被删除后重建过（OID 不同）；目标表里已经没有之前拷过的行；源表在中间被重写过（`VACUUM FULL`、`CLUSTER`、`TRUNCATE`：文件号变了，行的位置也变了）。`--full` 放弃所有进度，所选的表全部从头拷。
+- **两个运行同时进行。** 每一段只有在进度行仍停在本次运行读到的位置时才会提交。第二个拷同一张表的 `devsync` 会报 "the copy progress was changed by another devsync run" 并停止，不会留下多余的行。
+- **被杀掉的运行留下的会话。** 每个 devsync 会话都要求服务器做 TCP keepalive（`tcp_keepalives_idle = 60`、`tcp_keepalives_interval = 10`）。gophant 被杀、电脑休眠或断网后，服务器会在约三分钟内结束这个孤立会话，释放它的锁和源库快照，而不是等到操作系统默认的两小时。在此之前启动的新运行会等待这些锁释放。
+- `devsync.chunk_mb: 0` 表示新表重新整表一个事务拷贝（表内不能续传）；已经在进行中的拷贝则一次拷完剩下的部分。
 
 ### 与正在运行的 `s1 -> s3` 同步共存
 
@@ -149,9 +179,11 @@ See [configs/devsync.example.yaml](../configs/devsync.example.yaml) for the comp
 | `devsync.drop_removed_tables` | `true` | 自动删除开发机上曾由 `devsync` 同步但源库已删的表。 |
 | `devsync.vacuum_after_prune` | `true` | 大表删除旧数据后执行非阻塞 `VACUUM` 复用空间。 |
 | `devsync.source_statement_timeout` | `"0"` | 源库只读连接的可选 `statement_timeout`（`"0"` 表示不限制）。 |
+| `devsync.chunk_mb` | `256` | 全量拷入新建或重建的目标表，或拷入为空且在 `devsync_tables` 中没有记录的目标表时，每次拷贝并提交的源表数据量（MB）；运行中断后从最后提交的一段之后续传。`0` 表示整表一个事务。 |
 
 ### 已知限制
 
 - 大表增量同步基于 `order_column >= 水位线`：源库对大表历史行的物理 `DELETE`，以及开发机本地修改过但源库未更新的旧行，在普通增量同步中不会覆盖，如需完全对齐请使用 `--full`。
 - 若未来引入外键且未裁剪表引用了大表被裁掉的更早行，需自行处理或放宽外键校验。
 - 源库读取按单表事务一致（不建复制槽、不开跨表全局快照，以确保对源库零侵入）。
+- 续传过的表由多次运行的快照拼成。运行中断期间源库改动的行这样处理：更新后出现两次的行会被替换成当前版本（见上文）；但源库在已拷部分删除的行仍留在开发机上，更新后新版本仍在已拷部分的行在开发机上保持旧值，插入到已拷部分或因更新被移到已拷部分的行会缺失。以插入为主的数据库基本不受影响；之后的一次刷新运行会把这类表拷得完全一致。

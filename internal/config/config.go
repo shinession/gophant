@@ -191,6 +191,10 @@ type DevSync struct {
 	// SourceStatementTimeout optionally limits how long a single read statement on the source may
 	// run (0 disables the timeout).
 	SourceStatementTimeout Duration `yaml:"source_statement_timeout"`
+	// ChunkMB is how many megabytes of a source table are copied and committed at a time when a
+	// table is copied in full into a new or rebuilt target table. An interrupted copy resumes after
+	// the last committed chunk. 0 copies such a table in one transaction. Defaults to 256.
+	ChunkMB *int64 `yaml:"chunk_mb"`
 	// Tables overrides per-table settings. Keys are "database.schema.table" (takes precedence) or
 	// "schema.table".
 	Tables map[string]DevSyncTableRule `yaml:"tables"`
@@ -228,6 +232,17 @@ func (d *DevSync) EffectiveSequenceOffset() int64 {
 		return *d.SequenceOffset
 	}
 	return 100
+}
+
+// DefaultChunkMB is the default of devsync.chunk_mb.
+const DefaultChunkMB = 256
+
+// ChunkBytes returns the size of one copy chunk in bytes, or 0 when full copies are not chunked.
+func (d *DevSync) ChunkBytes() int64 {
+	if d.ChunkMB != nil {
+		return *d.ChunkMB << 20
+	}
+	return DefaultChunkMB << 20
 }
 
 // DropsRemovedTables reports whether previously synced tables removed from source are dropped on target.
@@ -503,6 +518,9 @@ func (c *Config) Validate() error {
 	}
 	if c.DevSync.SourceStatementTimeout.Std() < 0 {
 		add("devsync.source_statement_timeout must be >= 0")
+	}
+	if c.DevSync.ChunkMB != nil && (*c.DevSync.ChunkMB < 0 || *c.DevSync.ChunkMB > 1<<20) {
+		add("devsync.chunk_mb must be between 0 and 1048576")
 	}
 	for _, col := range c.DevSync.OrderColumns {
 		if strings.TrimSpace(col) == "" {

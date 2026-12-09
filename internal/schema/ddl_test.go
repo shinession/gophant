@@ -285,10 +285,13 @@ func TestFilterPreData(t *testing.T) {
 		"3482; 2604 16431 DEFAULT public new_events id postgres",
 		"220; 1259 16440 VIEW public active_orders postgres",
 		"221; 1259 16441 MATERIALIZED VIEW public daily_totals postgres",
-		"230; 1255 16450 FUNCTION public calc_tax(amount numeric, ts timestamp with time zone) postgres",
-		"231; 1255 16451 FUNCTION public new_helper(x integer) postgres",
+		// pg_dump names a routine by its argument types, but a comment on it by its identity arguments.
+		"230; 1255 16450 FUNCTION public calc_tax(numeric, timestamp with time zone) postgres",
+		"231; 1255 16451 FUNCTION public new_helper(integer) postgres",
+		"232; 1255 16452 AGGREGATE public row_count(*) postgres",
 		"3490; 0 0 COMMENT public TABLE orders postgres",
 		"3491; 0 0 COMMENT public TABLE new_events postgres",
+		"3492; 0 0 COMMENT public FUNCTION calc_tax(amount numeric, ts timestamp with time zone) postgres",
 		"3500; 2606 16466 CONSTRAINT public orders orders_pkey postgres",
 		"3501; 1259 16470 INDEX public idx_orders_ts postgres",
 		"3502; 0 0 MATERIALIZED VIEW DATA public daily_totals postgres",
@@ -304,7 +307,11 @@ func TestFilterPreData(t *testing.T) {
 		Tables:     map[string]bool{"public.orders": true},
 		Views:      map[string]bool{"public.active_orders": true},
 		MatViews:   map[string]bool{},
-		Routines:   map[string]bool{"public.calc_tax(amount numeric, ts timestamp with time zone)": true},
+		Routines:   map[string]bool{"public.calc_tax(numeric, timestamp with time zone)": true, "public.row_count(*)": true},
+		RoutineComments: map[string]bool{
+			"public.calc_tax(amount numeric, ts timestamp with time zone)": true,
+			"public.row_count(*)": true,
+		},
 	}
 
 	got, skipped, kept := filterPreData(toc, ex)
@@ -312,8 +319,8 @@ func TestFilterPreData(t *testing.T) {
 	if kept != 6 {
 		t.Errorf("kept = %d, want 6\nfiltered:\n%s", kept, got)
 	}
-	if len(skipped) != 11 {
-		t.Errorf("skipped = %d (%v), want 11", len(skipped), skipped)
+	if len(skipped) != 13 {
+		t.Errorf("skipped = %d (%v), want 13", len(skipped), skipped)
 	}
 	for _, mustKeep := range []string{"SCHEMA - analytics", "TABLE public new_events", "DEFAULT public new_events", "MATERIALIZED VIEW public daily_totals", "FUNCTION public new_helper", "COMMENT public TABLE new_events"} {
 		found := false
@@ -326,7 +333,7 @@ func TestFilterPreData(t *testing.T) {
 			t.Errorf("expected %q to remain active in:\n%s", mustKeep, got)
 		}
 	}
-	for _, mustSkip := range []string{"SCHEMA - public", "EXTENSION - pg_trgm", "TYPE public order_status", "SEQUENCE public orders_id_seq", "SEQUENCE OWNED BY public orders_id_seq", "TABLE public orders", "DEFAULT public orders", "VIEW public active_orders", "FUNCTION public calc_tax", "CONSTRAINT public orders", "INDEX public idx_orders_ts", "MATERIALIZED VIEW DATA public daily_totals"} {
+	for _, mustSkip := range []string{"SCHEMA - public", "EXTENSION - pg_trgm", "TYPE public order_status", "SEQUENCE public orders_id_seq", "SEQUENCE OWNED BY public orders_id_seq", "TABLE public orders", "DEFAULT public orders", "VIEW public active_orders", "FUNCTION public calc_tax", "AGGREGATE public row_count", "COMMENT public FUNCTION calc_tax", "CONSTRAINT public orders", "INDEX public idx_orders_ts", "MATERIALIZED VIEW DATA public daily_totals"} {
 		for _, line := range strings.Split(got, "\n") {
 			if strings.Contains(line, mustSkip) && !strings.HasPrefix(line, ";") {
 				t.Errorf("expected %q to be commented out:\n%s", mustSkip, line)

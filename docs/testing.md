@@ -13,7 +13,8 @@
 | `internal/meta` | the DDL, stage values, start position, the guarded `applied_lsn` statement |
 | `internal/catalog` | which column types are safe for binary COPY (arrays, composites, domains, ranges, recursion) |
 | `internal/precheck` | the judgement of every rule, the report and its output, the capacity for several slots, a publication that is missing or will be created |
-| `internal/schema` | `pg_dump`/`pg_restore` arguments (the password is never an argument), the restore list filters for pre-data and post-data |
+| `internal/schema` | `pg_dump`/`pg_restore` arguments (the password is never an argument), the restore list filters for pre-data and post-data (routines named as pg_dump names them in the table of contents) |
+| `internal/devsync` | the plan of every table (order column, the actions on an existing target, resuming or finishing an interrupted copy and when a copy starts over, empty never-synced target tables copied like new ones, tables removed from source), which copies are chunked, the COPY, upsert, prune, block range and duplicate key statements, the DDL diff |
 | `internal/snapshot` | the COPY statements, quoting of hostile identifiers, order of the tables, the snapshot name check |
 | `internal/cdc` | `pgoutput` messages built byte by byte and decoded, the scope filter, the spill file (order, relation versions, truncates, cleanup), the progress counters |
 | `internal/applier` | the SQL builder: ordinary table, unchanged TOAST, composite key, key change, no primary key with `NULL` and duplicates, generated and identity columns, partitioned root, text comparison, truncate, quoting |
@@ -54,7 +55,7 @@ The test builds the `linux/amd64` binary into `bin/`, starts fresh containers an
 
 ### Not covered
 
-TLS connections, other PostgreSQL versions, large data volumes and throughput, a different encoding or collation between s1 and s3, partitioned tables with several levels, `snapshot.skip_ddl = true`, extensions, and tables that use a column type without a binary format. A shutdown, a crash or a rollback of s3 while `sync` runs, and an invalidated slot, were checked by hand only (see section 6 of [operations.md](operations.md)). The multi-database mode ran with at most seven databases; not covered: a database whose locale provider is ICU, an encoding other than UTF8, and a cluster with many more databases.
+TLS connections, other PostgreSQL versions, large data volumes and throughput, a different encoding or collation between s1 and s3, partitioned tables with several levels, `snapshot.skip_ddl = true`, extensions, and tables that use a column type without a binary format. A shutdown, a crash or a rollback of s3 while `sync` runs, and an invalidated slot, were checked by hand only (see section 6 of [operations.md](operations.md)). The multi-database mode ran with at most seven databases; not covered: a database whose locale provider is ICU, an encoding other than UTF8, and a cluster with many more databases. Resuming an interrupted `devsync` (a process killed during the copy and during the index build, a lost connection, rows changed on source between two runs, a source table rewritten in between, `--full`, `--table`, two runs on the same table, `chunk_mb: 0`, an empty never-synced target table) was checked by hand against two local PostgreSQL 18 servers; there is no automated end-to-end test for it.
 
 ---
 
@@ -73,7 +74,8 @@ TLS connections, other PostgreSQL versions, large data volumes and throughput, a
 | `internal/meta` | DDL、阶段取值、起始位点、带保护的 `applied_lsn` 语句 |
 | `internal/catalog` | 哪些列类型可以安全地用二进制 COPY（数组、复合类型、domain、range、递归） |
 | `internal/precheck` | 每条规则的判断、报告及其输出、多个槽的容量、缺少或将被创建的 publication |
-| `internal/schema` | `pg_dump`/`pg_restore` 参数（密码从不作为参数）、pre-data 和 post-data 的恢复列表过滤 |
+| `internal/schema` | `pg_dump`/`pg_restore` 参数（密码从不作为参数）、pre-data 和 post-data 的恢复列表过滤（函数按 pg_dump 在目录中的命名方式匹配） |
+| `internal/devsync` | 每张表的计划（排序列、开发机已有库时的动作、中断拷贝的续传或收尾以及何时整表重来、为空且从未同步过的目标表按新表拷贝、源库已删除的表）、哪些拷贝分段、COPY / upsert / 裁剪 / 块范围 / 重复主键语句、DDL 差异 |
 | `internal/snapshot` | COPY 语句、恶意标识符的引用、表的顺序、快照名检查 |
 | `internal/cdc` | 逐字节构造并解码 `pgoutput` 消息、范围过滤、溢写文件（顺序、relation 版本、truncate、清理）、进度计数 |
 | `internal/applier` | SQL 构建：普通表、未变更 TOAST、复合主键、改主键、无主键且含 `NULL` 和重复行、生成列和 identity 列、分区根表、文本比较、truncate、引用 |
@@ -111,4 +113,4 @@ TLS connections, other PostgreSQL versions, large data volumes and throughput, a
 
 ### 未覆盖
 
-TLS 连接、其他 PostgreSQL 版本、大数据量和吞吐、s1 与 s3 编码或排序规则不同、多级分区表、`snapshot.skip_ddl = true`、扩展，以及使用没有二进制格式的列类型的表。s3 在 `sync` 运行期间关机、崩溃或被回退，以及槽失效，只做过手工检查（见 [operations.md](operations.md) 第 6 节）。多库模式最多用七个库运行过；未覆盖：locale provider 是 ICU 的库、UTF8 以外的编码，以及库多得多的集群。
+TLS 连接、其他 PostgreSQL 版本、大数据量和吞吐、s1 与 s3 编码或排序规则不同、多级分区表、`snapshot.skip_ddl = true`、扩展，以及使用没有二进制格式的列类型的表。s3 在 `sync` 运行期间关机、崩溃或被回退，以及槽失效，只做过手工检查（见 [operations.md](operations.md) 第 6 节）。多库模式最多用七个库运行过；未覆盖：locale provider 是 ICU 的库、UTF8 以外的编码，以及库多得多的集群。`devsync` 中断后续传（拷贝中和建索引时杀进程、连接断开、两次运行之间源库改动、中间源表被重写、`--full`、`--table`、两个运行拷同一张表、`chunk_mb: 0`、为空且从未同步过的目标表）只在两台本地 PostgreSQL 18 上手工检查过，没有自动化的端到端测试。

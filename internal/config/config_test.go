@@ -172,7 +172,8 @@ func TestDevSyncExampleConfigurationIsValid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the devsync example configuration does not load: %v", err)
 	}
-	if !cfg.Databases.Auto || cfg.DevSync.MaxRows != 1000000 || cfg.DevSync.Workers != 2 || !cfg.DevSync.DropsOwner() {
+	if !cfg.Databases.Auto || cfg.DevSync.MaxRows != 1000000 || cfg.DevSync.Workers != 2 || !cfg.DevSync.DropsOwner() ||
+		cfg.DevSync.ChunkBytes() != 256<<20 {
 		t.Errorf("unexpected values in devsync.example.yaml: %+v", cfg.DevSync)
 	}
 	if !strings.Contains(cfg.Source.DSN, "srcpass@") || !strings.Contains(cfg.Target.DSN, "devpass@") {
@@ -302,6 +303,34 @@ func TestDevSyncDefaults(t *testing.T) {
 	if !d.RequiresOrderIndex() || !d.DropsOwner() || !d.DropsPrivileges() || !d.SyncsSequences() ||
 		!d.DropsRemovedTables() || !d.VacuumsAfterPrune() || d.EffectiveSequenceOffset() != 100 {
 		t.Errorf("unexpected boolean/offset defaults: %+v", d)
+	}
+	if d.ChunkBytes() != 256<<20 {
+		t.Errorf("chunk_mb default: ChunkBytes() = %d, want %d", d.ChunkBytes(), 256<<20)
+	}
+}
+
+func TestDevSyncChunkMB(t *testing.T) {
+	for _, tc := range []struct {
+		yaml string
+		want int64
+	}{
+		{"devsync:\n  chunk_mb: 0\n", 0},
+		{"devsync:\n  chunk_mb: 1\n", 1 << 20},
+		{"devsync:\n  chunk_mb: 1024\n", 1 << 30},
+	} {
+		cfg, err := Parse([]byte(minimalYAML + tc.yaml))
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", tc.yaml, err)
+		}
+		if got := cfg.DevSync.ChunkBytes(); got != tc.want {
+			t.Errorf("%q: ChunkBytes() = %d, want %d", tc.yaml, got, tc.want)
+		}
+	}
+	for _, bad := range []string{"devsync:\n  chunk_mb: -1\n", "devsync:\n  chunk_mb: 1048577\n"} {
+		_, err := Parse([]byte(minimalYAML + bad))
+		if err == nil || !strings.Contains(err.Error(), "devsync.chunk_mb") {
+			t.Errorf("%q: want a devsync.chunk_mb error, got %v", bad, err)
+		}
 	}
 }
 

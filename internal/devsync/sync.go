@@ -27,6 +27,7 @@ const maxTableAttempts = 3
 type DBStats struct {
 	TablesCreated     int
 	TablesRebuilt     int
+	TablesResumed     int
 	TablesRefreshed   int
 	TablesIncremental int
 	TablesSkipped     int
@@ -46,6 +47,32 @@ type DBSyncer struct {
 	Logger   *slog.Logger
 	Out      io.Writer
 	PlanOpts PlanOptions
+	// SourceMajor is the major version of the source server (0 when unknown).
+	SourceMajor int
+}
+
+// chunkBytes returns the chunk size of a full copy into a new or rebuilt table, or 0 when such a
+// copy runs in one transaction. A chunk is a range of source blocks read with a TID range scan,
+// which PostgreSQL has since version 14.
+func (s *DBSyncer) chunkBytes() int64 {
+	if s.SourceMajor > 0 && s.SourceMajor < 14 {
+		return 0
+	}
+	return s.Cfg.DevSync.ChunkBytes()
+}
+
+// copiesInChunks reports whether tp is copied by copyChunked: every resumed copy, and, when chunking
+// is on, a full copy into a new or rebuilt table or into an empty table that was never synced.
+func copiesInChunks(tp TablePlan, chunkBytes int64) bool {
+	switch tp.Action {
+	case ActionResume:
+		return true
+	case ActionCreate, ActionRebuild:
+		return chunkBytes > 0 && tp.Mode == ModeFull
+	case ActionTruncateCopy:
+		return chunkBytes > 0 && tp.Mode == ModeFull && tp.FillEmpty
+	}
+	return false
 }
 
 // Run executes plan against Dst using Src as a strictly read-only source.
@@ -53,6 +80,22 @@ func (s *DBSyncer) Run(ctx context.Context, plan *DBPlan) (DBStats, error) {
 	started := time.Now()
 	store := NewMetaStore(s.Cfg.Target.MetaSchema)
 	if err := store.Ensure(ctx, s.Dst); err != nil {
+		return DBStats{}, err
+	}
+	if s.Cfg.DevSync.ChunkBytes() > 0 && s.chunkBytes() == 0 {
+		s.Logger.Info("full copies are not chunked: the source server has no TID range scan (PostgreSQL 14 or later)",
+			"source_pg", s.SourceMajor)
+	}
+	// A progress row only stays valid for a table that this run resumes or finishes. Every other
+	// planned table is copied from the start (or not copied at all), so its old progress row no longer
+	// describes the target table and must not be resumed later.
+	var stale []QualifiedName
+	for _, tp := range plan.Tables {
+		if tp.HasProgress && tp.Action != ActionResume && tp.Action != ActionFinish {
+			stale = append(stale, QualifiedName{Schema: tp.Progress.Schema, Name: tp.Progress.Name})
+		}
+	}
+	if err := store.DeleteProgress(ctx, s.Dst, stale, false); err != nil {
 		return DBStats{}, err
 	}
 
@@ -116,7 +159,23 @@ func (s *DBSyncer) runFresh(ctx context.Context, plan *DBPlan, store *MetaStore,
 	if err := schRunner.RestorePostData(ctx, archive, s.Cfg.DevSync.Workers, nil); err != nil {
 		return stats, err
 	}
+	if err := store.DeleteProgress(ctx, s.Dst, planTableNames(plan.Tables), true); err != nil {
+		return stats, err
+	}
 	return stats, nil
+}
+
+// planTableNames returns the schema.table names of the planned tables.
+func planTableNames(plans []TablePlan) []QualifiedName {
+	out := make([]QualifiedName, 0, len(plans))
+	for _, tp := range plans {
+		if tp.Action == ActionDrop {
+			out = append(out, QualifiedName{Schema: tp.Meta.Schema, Name: tp.Meta.Name})
+		} else {
+			out = append(out, QualifiedName{Schema: tp.Source.Table.Schema, Name: tp.Source.Table.Name})
+		}
+	}
+	return out
 }
 
 // runExisting handles an already-populated target database: non-table/enum prep -> drop removed &
@@ -177,6 +236,9 @@ func (s *DBSyncer) runExisting(ctx context.Context, plan *DBPlan, store *MetaSto
 				return DBStats{}, fmt.Errorf("drop removed table %s: %w", tp.Meta.FullName(), err)
 			}
 			if err := store.Delete(ctx, s.Dst, tp.Meta.Schema, tp.Meta.Name); err != nil {
+				return DBStats{}, err
+			}
+			if err := store.DeleteProgress(ctx, s.Dst, []QualifiedName{{Schema: tp.Meta.Schema, Name: tp.Meta.Name}}, false); err != nil {
 				return DBStats{}, err
 			}
 			droppedCount++
@@ -242,6 +304,10 @@ func (s *DBSyncer) runExisting(ctx context.Context, plan *DBPlan, store *MetaSto
 		if err := schRunner.RestorePostData(ctx, archive, s.Cfg.DevSync.Workers, existingPost); err != nil {
 			return stats, err
 		}
+		// The indexes and constraints of the tables whose rows are complete exist now.
+		if err := store.DeleteProgress(ctx, s.Dst, planTableNames(copyList), true); err != nil {
+			return stats, err
+		}
 	}
 
 	return stats, nil
@@ -290,7 +356,11 @@ func (s *DBSyncer) needsSchemaDump(plan *DBPlan) bool {
 		}
 	}
 	for _, tp := range plan.Tables {
-		if tp.Action == ActionCreate || tp.Action == ActionRebuild || tp.Diff.HasIndexOrTriggerChanges() {
+		switch tp.Action {
+		case ActionCreate, ActionRebuild, ActionResume, ActionFinish:
+			return true
+		}
+		if tp.Diff.HasIndexOrTriggerChanges() {
 			return true
 		}
 	}
@@ -317,6 +387,18 @@ func (s *DBSyncer) copyTables(ctx context.Context, plans []TablePlan, store *Met
 		return work[i].FullName() < work[j].FullName()
 	})
 
+	// Record every chunked copy before the first row moves: a table that this run does not reach is
+	// then resumed from its first block by the next run instead of being dropped and created again.
+	chunk := s.chunkBytes()
+	for _, tp := range work {
+		if tp.Action != ActionResume && copiesInChunks(tp, chunk) {
+			t := tp.Source.Table
+			if err := store.StartProgress(ctx, s.Dst, t.Schema, t.Name, StructureHash(tp.Source)); err != nil {
+				return DBStats{}, err
+			}
+		}
+	}
+
 	srcCfg, err := sourceConnConfig(s.Cfg, "gophant-devsync")
 	if err != nil {
 		return DBStats{}, err
@@ -327,8 +409,8 @@ func (s *DBSyncer) copyTables(ctx context.Context, plans []TablePlan, store *Met
 	}
 
 	var (
-		created, rebuilt, refreshed, incremental, skipped atomic.Int64
-		rowsCopied, rowsPruned, bytesStreamed, done       atomic.Int64
+		created, rebuilt, resumed, refreshed, incremental, skipped atomic.Int64
+		rowsCopied, rowsPruned, bytesStreamed, done                atomic.Int64
 	)
 
 	workers := min(s.Cfg.DevSync.Workers, len(work))
@@ -349,11 +431,12 @@ func (s *DBSyncer) copyTables(ctx context.Context, plans []TablePlan, store *Met
 
 	for range workers {
 		w := &copyWorker{
-			cfg:    s.Cfg,
-			store:  store,
-			logger: s.Logger,
-			srcCfg: srcCfg,
-			dstCfg: dstCfg,
+			cfg:        s.Cfg,
+			store:      store,
+			logger:     s.Logger,
+			srcCfg:     srcCfg,
+			dstCfg:     dstCfg,
+			chunkBytes: chunk,
 		}
 		g.Go(func() error {
 			defer w.reset()
@@ -370,6 +453,8 @@ func (s *DBSyncer) copyTables(ctx context.Context, plans []TablePlan, store *Met
 					created.Add(1)
 				case resultRebuilt:
 					rebuilt.Add(1)
+				case resultResumed:
+					resumed.Add(1)
 				case resultRefreshed:
 					refreshed.Add(1)
 				case resultIncremental:
@@ -394,6 +479,7 @@ func (s *DBSyncer) copyTables(ctx context.Context, plans []TablePlan, store *Met
 	return DBStats{
 		TablesCreated:     int(created.Load()),
 		TablesRebuilt:     int(rebuilt.Load()),
+		TablesResumed:     int(resumed.Load()),
 		TablesRefreshed:   int(refreshed.Load()),
 		TablesIncremental: int(incremental.Load()),
 		TablesSkipped:     int(skipped.Load()),
@@ -406,6 +492,7 @@ func (s *DBSyncer) copyTables(ctx context.Context, plans []TablePlan, store *Met
 const (
 	resultCreated     = "created"
 	resultRebuilt     = "rebuilt"
+	resultResumed     = "resumed"
 	resultRefreshed   = "refreshed"
 	resultIncremental = "incremental"
 	resultSkipped     = "skipped"
@@ -425,6 +512,11 @@ type copyWorker struct {
 	srcCfg   *pgx.ConnConfig
 	dstCfg   *pgx.ConnConfig
 	src, dst *pgx.Conn
+	// chunkBytes is the chunk size of full copies into new or rebuilt tables (0: one transaction).
+	chunkBytes int64
+	// The chunks, rows and bytes that copyChunked committed for the current table, over all attempts.
+	chunksCommitted               int
+	rowsCommitted, bytesCommitted int64
 }
 
 func (w *copyWorker) open(ctx context.Context) error {
@@ -463,12 +555,18 @@ func (w *copyWorker) reset() {
 }
 
 func (w *copyWorker) syncTable(ctx context.Context, tp TablePlan) (tableResult, error) {
+	w.chunksCommitted, w.rowsCommitted, w.bytesCommitted = 0, 0, 0
 	for attempt := 1; ; attempt++ {
+		before := w.chunksCommitted
 		res, err := w.syncOnce(ctx, tp, attempt > 1)
 		if err == nil {
 			return res, nil
 		}
 		w.reset()
+		if w.chunksCommitted > before {
+			// The failed attempt still moved a chunked copy forward: count the attempts afresh.
+			attempt = 1
+		}
 		if ctx.Err() != nil || attempt >= maxTableAttempts || !pg.IsRetryable(err) {
 			return tableResult{}, fmt.Errorf("sync %s: %w", tp.FullName(), err)
 		}
@@ -487,10 +585,24 @@ func (w *copyWorker) syncOnce(ctx context.Context, tp TablePlan, isRetry bool) (
 	}
 	switch tp.Action {
 	case ActionCreate:
+		if copiesInChunks(tp, w.chunkBytes) {
+			return w.copyChunked(ctx, tp, resultCreated)
+		}
 		return w.copyReplace(ctx, tp, isRetry, resultCreated)
 	case ActionRebuild:
+		if copiesInChunks(tp, w.chunkBytes) {
+			return w.copyChunked(ctx, tp, resultRebuilt)
+		}
 		return w.copyReplace(ctx, tp, isRetry, resultRebuilt)
+	case ActionResume:
+		return w.copyChunked(ctx, tp, resultResumed)
+	case ActionFinish:
+		// The rows are complete; the missing indexes and constraints come with the post-data restore.
+		return tableResult{kind: resultResumed}, nil
 	case ActionTruncateCopy:
+		if copiesInChunks(tp, w.chunkBytes) {
+			return w.copyChunked(ctx, tp, resultRefreshed)
+		}
 		return w.copyReplace(ctx, tp, true, resultRefreshed)
 	case ActionIncremental:
 		return w.syncIncremental(ctx, tp)
@@ -755,7 +867,18 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// Server-side TCP keepalive of every devsync session: the server probes an idle connection after
+// one minute and then every ten seconds. When gophant is killed, or its computer sleeps or loses the
+// network, the server ends the orphaned session (and releases its locks and its source snapshot)
+// within a few minutes instead of after the operating system default of two hours. The number of
+// probes is left to the server's operating system: Windows does not let a program change it.
+var serverKeepalive = map[string]string{
+	"tcp_keepalives_idle":     "60",
+	"tcp_keepalives_interval": "10",
+}
+
 // sourceConnConfig prepares a strictly read-only, deterministic-timezone connection config for source.
+// standard_conforming_strings is on so that quoteLiteral produces valid literals for this session.
 func sourceConnConfig(cfg *config.Config, appName string) (*pgx.ConnConfig, error) {
 	cc, err := pg.ParseConfig(cfg.Source.DSN, appName)
 	if err != nil {
@@ -764,6 +887,10 @@ func sourceConnConfig(cfg *config.Config, appName string) (*pgx.ConnConfig, erro
 	cc.RuntimeParams["default_transaction_read_only"] = "on"
 	cc.RuntimeParams["datestyle"] = "ISO"
 	cc.RuntimeParams["timezone"] = "UTC"
+	cc.RuntimeParams["standard_conforming_strings"] = "on"
+	for k, v := range serverKeepalive {
+		cc.RuntimeParams[k] = v
+	}
 	if d := cfg.DevSync.SourceStatementTimeout.Std(); d > 0 {
 		cc.RuntimeParams["statement_timeout"] = strconv.FormatInt(d.Milliseconds(), 10)
 	}
@@ -772,19 +899,26 @@ func sourceConnConfig(cfg *config.Config, appName string) (*pgx.ConnConfig, erro
 
 // targetConnConfig prepares a deterministic-timezone connection config for target.
 func targetConnConfig(cfg *config.Config, appName string) (*pgx.ConnConfig, error) {
-	cc, err := pg.ParseConfig(cfg.Target.DSN, appName)
+	return targetConnConfigFor(cfg.Target.DSN, appName)
+}
+
+func targetConnConfigFor(dsn, appName string) (*pgx.ConnConfig, error) {
+	cc, err := pg.ParseConfig(dsn, appName)
 	if err != nil {
 		return nil, fmt.Errorf("target: %w", err)
 	}
 	cc.RuntimeParams["datestyle"] = "ISO"
 	cc.RuntimeParams["timezone"] = "UTC"
+	for k, v := range serverKeepalive {
+		cc.RuntimeParams[k] = v
+	}
 	return cc, nil
 }
 
 func (s *DBSyncer) printSummary(db string, st DBStats) {
 	fmt.Fprintf(s.Out, "\ndevsync complete for %s (%s):\n", db, st.Duration.Round(time.Millisecond))
-	fmt.Fprintf(s.Out, "  tables   : created=%d, rebuilt=%d, refreshed=%d, incremental=%d, skipped=%d, dropped=%d\n",
-		st.TablesCreated, st.TablesRebuilt, st.TablesRefreshed, st.TablesIncremental, st.TablesSkipped, st.TablesDropped)
+	fmt.Fprintf(s.Out, "  tables   : created=%d, rebuilt=%d, resumed=%d, refreshed=%d, incremental=%d, skipped=%d, dropped=%d\n",
+		st.TablesCreated, st.TablesRebuilt, st.TablesResumed, st.TablesRefreshed, st.TablesIncremental, st.TablesSkipped, st.TablesDropped)
 	fmt.Fprintf(s.Out, "  rows     : copied=%s, pruned=%s, streamed=%s\n",
 		format.Int(st.RowsCopied), format.Int(st.RowsPruned), format.Bytes(st.BytesStreamed))
 	if s.Cfg.DevSync.SyncsSequences() && len(s.PlanOpts.OnlyTables) == 0 {

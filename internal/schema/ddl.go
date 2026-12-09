@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/shinession/gophant/internal/config"
 	"github.com/shinession/gophant/internal/pg"
 )
@@ -180,7 +181,12 @@ type ExistingPreData struct {
 	Tables     map[string]bool
 	Views      map[string]bool
 	MatViews   map[string]bool
-	Routines   map[string]bool
+	// Routines are keyed the way pg_dump names a function, procedure or aggregate in the table of
+	// contents: schema.name(argument types), for example public.f(integer, text).
+	Routines map[string]bool
+	// RoutineComments are keyed the way a COMMENT entry names its routine: schema.name(identity
+	// arguments) with argument names, for example public.f(x integer, y text).
+	RoutineComments map[string]bool
 }
 
 // LoadExistingPreData reads the pre-data object names currently present in the database behind q.
@@ -241,13 +247,58 @@ FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE c.relkind = 'm' AND n.nspname NOT IN ('pg_catalog', 'information_schema')`); err != nil {
 		return nil, fmt.Errorf("list materialized views on target: %w", err)
 	}
-	if ex.Routines, err = load(`SELECT n.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')'
+	if ex.RoutineComments, err = load(`SELECT n.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')'
 FROM pg_proc p
 JOIN pg_namespace n ON n.oid = p.pronamespace
 WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')`); err != nil {
 		return nil, fmt.Errorf("list routines on target: %w", err)
 	}
+	if ex.Routines, err = loadRoutineSignatures(ctx, q); err != nil {
+		return nil, fmt.Errorf("list routines on target: %w", err)
+	}
 	return &ex, nil
+}
+
+// routineSignaturesSQL names every routine the way pg_dump does in the table of contents of an
+// archive (format_function_signature and format_aggregate_signature in pg_dump.c): the argument
+// types only, each formatted by format_type(type, NULL) while search_path is empty, so that every
+// type outside pg_catalog is schema-qualified. An aggregate without arguments is name(*).
+const routineSignaturesSQL = `
+SELECT n.nspname || '.' || p.proname || '(' ||
+       CASE WHEN p.prokind = 'a' AND p.pronargs = 0 THEN '*'
+            ELSE COALESCE((SELECT pg_catalog.string_agg(pg_catalog.format_type(a.t, NULL), ', ' ORDER BY a.i)
+                           FROM pg_catalog.unnest(p.proargtypes::pg_catalog.oid[]) WITH ORDINALITY AS a(t, i)), '')
+       END || ')'
+FROM pg_catalog.pg_proc p
+JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')`
+
+// loadRoutineSignatures runs routineSignaturesSQL in a transaction of its own with an empty
+// search_path. q must be able to begin a transaction (a pool, a connection or a transaction).
+func loadRoutineSignatures(ctx context.Context, q pg.Querier) (map[string]bool, error) {
+	b, ok := q.(interface {
+		Begin(ctx context.Context) (pgx.Tx, error)
+	})
+	if !ok {
+		return nil, fmt.Errorf("%T cannot begin a transaction", q)
+	}
+	tx, err := b.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "SET LOCAL search_path = ''"); err != nil {
+		return nil, err
+	}
+	names, err := pg.QueryStrings(ctx, tx, routineSignaturesSQL)
+	if err != nil {
+		return nil, err
+	}
+	set := make(map[string]bool, len(names))
+	for _, n := range names {
+		set[n] = true
+	}
+	return set, nil
 }
 
 // ExistingObjects are the post-data objects that a database already has. Indexes are keyed by
@@ -579,7 +630,7 @@ func commentTargetExists(body string, w []string, ex *ExistingPreData) (string, 
 			rest := strings.TrimLeft(body[len(prefix):], " \t")
 			if closeParen := strings.LastIndexByte(rest, ')'); closeParen >= 0 {
 				k := schema + "." + rest[:closeParen+1]
-				return "comment:" + k, ex.Routines[k]
+				return "comment:" + k, ex.RoutineComments[k]
 			}
 		}
 	}
