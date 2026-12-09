@@ -35,6 +35,16 @@ Covered (columns added on s1, about 10 s): a column without default, with an UPD
 
 Mutation check (scratch script, not in the repository): 23 deliberate changes of the new code (feature off, guard removed, no flush, no lock timeout or no reset, missing value ignored or read from the wrong relations, no `search_path`, no savepoint, no fallback, each kind of change bypassing the column check, the source not passed, `55P03` not transient, and more) were each caught by at least one test.
 
+`internal/schema/progress_pg_test.go` (since v0.1.9) runs the real `pg_dump` and `pg_restore`. Besides `GOPHANT_TEST_PG` it needs `GOPHANT_TEST_PG_BIN`, the directory of `pg_dump` and `pg_restore` of the same major version as the server or newer. It creates the databases `gophant_it_src`, `gophant_it_dst1` and `gophant_it_dst2` and drops them at the end.
+
+```text
+GOPHANT_TEST_PG="postgres://postgres@127.0.0.1:55440/postgres?sslmode=disable" GOPHANT_TEST_PG_BIN=/usr/pgsql-18/bin go test -count=1 -run TestPG ./internal/schema/
+```
+
+Covered (progress log of the dump and the imports, about 5 s, the one-minute interval shortened to 150 ms): a parallel post-data import while another session holds a lock on the table (the progress line shows the running items and the sessions of `pg_restore` waiting for the lock, then building the index); a serial import; an import that skips existing objects (only the missing objects and the INDEX ATTACH entries, which the restore list always keeps, are counted); a failing import whose error carries the error of `pg_restore` without the progress lines. The parser is also tested without a server (`progress_test.go`), with the output of real PostgreSQL 18 runs.
+
+Mutation check (scratch script, not in the repository): of 30 deliberate changes of the new code (no `--verbose`, translated messages, no or wrong `application_name`, items not filtered, missed items, slow-item threshold, errors or foreign lines dropped, progress lines kept, no trimming, serial and parallel parsing swapped, last item not closed, no server part, stop on a server error, commented entries or unfiltered list counted, no total without existing objects, percentages, lock wait, heartbeat not started, and more) 29 were caught. Not caught: the stop function returning without waiting for the progress goroutine; the difference lasts microseconds and cannot be observed without a test hook, so it was checked by reading.
+
 ### End-to-end tests
 
 They run the real tool against PostgreSQL 16 (s1) and PostgreSQL 18 (s3) in Docker Compose ([test/e2e](../test/e2e)).
@@ -67,7 +77,7 @@ The test builds the `linux/amd64` binary into `bin/`, starts fresh containers an
 
 ### Not covered
 
-Columns added on s1 were run with the real binary against two local PostgreSQL 18 servers (the old v0.1.7 stopped on the column, v0.1.8 resumed from that position, then the cases of [cdc_applier.md](cdc_applier.md) in the multi-database mode, `verify` reporting exactly the tables with a warning); not with PostgreSQL 16 as s1 (this machine has no PostgreSQL 16 `initdb`) and not in the Docker end-to-end tests. TLS connections, other PostgreSQL versions, large data volumes and throughput, a different encoding or collation between s1 and s3, partitioned tables with several levels, `snapshot.skip_ddl = true`, extensions, and tables that use a column type without a binary format. A shutdown, a crash or a rollback of s3 while `sync` runs, and an invalidated slot, were checked by hand only (see section 6 of [operations.md](operations.md)). The multi-database mode ran with at most seven databases; not covered: a database whose locale provider is ICU, an encoding other than UTF8, and a cluster with many more databases. Resuming an interrupted `devsync` (a process killed during the copy and during the index build, a lost connection, rows changed on source between two runs, a source table rewritten in between, `--full`, `--table`, two runs on the same table, `chunk_mb: 0`, an empty never-synced target table) was checked by hand against two local PostgreSQL 18 servers; there is no automated end-to-end test for it.
+Columns added on s1 were run with the real binary against two local PostgreSQL 18 servers (the old v0.1.7 stopped on the column, v0.1.8 resumed from that position, then the cases of [cdc_applier.md](cdc_applier.md) in the multi-database mode, `verify` reporting exactly the tables with a warning); not with PostgreSQL 16 as s1 (this machine has no PostgreSQL 16 `initdb`) and not in the Docker end-to-end tests. TLS connections, other PostgreSQL versions, large data volumes and throughput, a different encoding or collation between s1 and s3, partitioned tables with several levels, `snapshot.skip_ddl = true`, extensions, and tables that use a column type without a binary format. A shutdown, a crash or a rollback of s3 while `sync` runs, and an invalidated slot, were checked by hand only (see section 6 of [operations.md](operations.md)). The multi-database mode ran with at most seven databases; not covered: a database whose locale provider is ICU, an encoding other than UTF8, and a cluster with many more databases. Resuming an interrupted `devsync` (a process killed during the copy and during the index build, a lost connection, rows changed on source between two runs, a source table rewritten in between, `--full`, `--table`, two runs on the same table, `chunk_mb: 0`, an empty never-synced target table) was checked by hand against two local PostgreSQL 18 servers; there is no automated end-to-end test for it. The progress log of `pg_dump` and `pg_restore` (v0.1.9) ran only with the PostgreSQL 18 tools against PostgreSQL 18, not on a large database and not with the real one-minute interval; the race detector could not run on this machine (no cgo).
 
 ---
 
@@ -106,6 +116,14 @@ Columns added on s1 were run with the real binary against two local PostgreSQL 1
 
 变异检查（临时脚本，不在仓库中）：对新代码的 23 处故意修改（关闭功能、去掉防护、不先发送、没有锁超时或不复位、忽略旧行的值或从错误的关系读取、没有 `search_path`、没有 savepoint、没有回退、每种变更绕过列检查、没有传入源库、`55P03` 不算暂时性错误等）都至少被一个测试发现。
 
+`internal/schema/progress_pg_test.go`（从 v0.1.9 起）运行真实的 `pg_dump` 和 `pg_restore`。除 `GOPHANT_TEST_PG` 外还需要 `GOPHANT_TEST_PG_BIN`，即与服务器主版本相同或更新的 `pg_dump`、`pg_restore` 所在目录。它创建库 `gophant_it_src`、`gophant_it_dst1` 和 `gophant_it_dst2`，结束时删除。
+
+命令见上面英文部分的代码块。
+
+覆盖内容（导出与导入的进度日志，约 5 秒，一分钟的间隔缩短为 150 毫秒）：另一个会话占着表锁时的并行 post-data 导入（进度行显示正在运行的条目，以及 `pg_restore` 的会话先在等锁、然后在建索引）；串行导入；跳过已存在对象的导入（只统计缺失的对象和恢复列表总会保留的 INDEX ATTACH 条目）；失败的导入，其错误信息带有 `pg_restore` 的错误而不带进度行。解析器另有不需要服务器的测试（`progress_test.go`），使用真实 PostgreSQL 18 运行的输出。
+
+变异检查（临时脚本，不在仓库中）：对新代码的 30 处故意修改（去掉 `--verbose`、消息被翻译、没有或错误的 `application_name`、不过滤条目、missed 条目、慢条目阈值、丢掉错误行或非工具行、保留进度行、不截断、串行与并行解析互换、最后一个条目不收尾、没有服务器部分、服务器出错就停止、统计被注释的条目或未过滤的列表、没有已存在对象时没有总数、百分比、等锁、心跳没有启动等）中 29 处被发现。未被发现：停止函数不等进度 goroutine 结束就返回；差别只有几微秒，没有测试钩子无法观察，因此只通过阅读代码检查。
+
 ### 端到端测试
 
 它们在 Docker Compose 中用真实工具对 PostgreSQL 16（s1）和 PostgreSQL 18（s3）运行（[test/e2e](../test/e2e)）。
@@ -135,4 +153,4 @@ Columns added on s1 were run with the real binary against two local PostgreSQL 1
 
 ### 未覆盖
 
-s1 新增列用真实的可执行文件在两台本地 PostgreSQL 18 上运行过（旧的 v0.1.7 在该列处停止，v0.1.8 从该位点继续，然后在多库模式下跑了 [cdc_applier.md](cdc_applier.md) 中的各种情形，`verify` 恰好报告了带警告的那些表）；没有以 PostgreSQL 16 作为 s1 运行过（这台机器没有 PostgreSQL 16 的 `initdb`），也没有在 Docker 端到端测试中运行。TLS 连接、其他 PostgreSQL 版本、大数据量和吞吐、s1 与 s3 编码或排序规则不同、多级分区表、`snapshot.skip_ddl = true`、扩展，以及使用没有二进制格式的列类型的表。s3 在 `sync` 运行期间关机、崩溃或被回退，以及槽失效，只做过手工检查（见 [operations.md](operations.md) 第 6 节）。多库模式最多用七个库运行过；未覆盖：locale provider 是 ICU 的库、UTF8 以外的编码，以及库多得多的集群。`devsync` 中断后续传（拷贝中和建索引时杀进程、连接断开、两次运行之间源库改动、中间源表被重写、`--full`、`--table`、两个运行拷同一张表、`chunk_mb: 0`、为空且从未同步过的目标表）只在两台本地 PostgreSQL 18 上手工检查过，没有自动化的端到端测试。
+s1 新增列用真实的可执行文件在两台本地 PostgreSQL 18 上运行过（旧的 v0.1.7 在该列处停止，v0.1.8 从该位点继续，然后在多库模式下跑了 [cdc_applier.md](cdc_applier.md) 中的各种情形，`verify` 恰好报告了带警告的那些表）；没有以 PostgreSQL 16 作为 s1 运行过（这台机器没有 PostgreSQL 16 的 `initdb`），也没有在 Docker 端到端测试中运行。TLS 连接、其他 PostgreSQL 版本、大数据量和吞吐、s1 与 s3 编码或排序规则不同、多级分区表、`snapshot.skip_ddl = true`、扩展，以及使用没有二进制格式的列类型的表。s3 在 `sync` 运行期间关机、崩溃或被回退，以及槽失效，只做过手工检查（见 [operations.md](operations.md) 第 6 节）。多库模式最多用七个库运行过；未覆盖：locale provider 是 ICU 的库、UTF8 以外的编码，以及库多得多的集群。`devsync` 中断后续传（拷贝中和建索引时杀进程、连接断开、两次运行之间源库改动、中间源表被重写、`--full`、`--table`、两个运行拷同一张表、`chunk_mb: 0`、为空且从未同步过的目标表）只在两台本地 PostgreSQL 18 上手工检查过，没有自动化的端到端测试。`pg_dump` 和 `pg_restore` 的进度日志（v0.1.9）只用 PostgreSQL 18 的工具在 PostgreSQL 18 上运行过，没有在大库上、也没有以真实的一分钟间隔运行过；这台机器上无法运行 race detector（没有 cgo）。

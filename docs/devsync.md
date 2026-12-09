@@ -52,6 +52,10 @@ A run that stops part-way (the process is killed, the computer sleeps, the netwo
 - **Sessions of a killed run.** Every devsync session asks the server for TCP keepalive (`tcp_keepalives_idle = 60`, `tcp_keepalives_interval = 10`). When gophant is killed or its computer sleeps or loses the network, the server ends the orphaned session, and releases its locks and its source snapshot, within about three minutes instead of the operating system default of two hours. A new run started before then waits for those locks.
 - `devsync.chunk_mb: 0` copies a new table in one transaction again (no resume inside the table); a copy that is already in progress is then finished in one go.
 
+### Progress log (since v0.1.9)
+
+The schema dump and the pre-data and post-data imports log a line every minute: what is done, what is running, and what the sessions of `pg_restore` are doing on the target (building an index and how far, or waiting for a lock). See [snapshot.md](snapshot.md), "Progress of the schema dump and the imports".
+
 ### Coexistence with an active `s1 -> s3` migration
 
 - All source connections set `default_transaction_read_only = on` and use `application_name = gophant-devsync`.
@@ -151,6 +155,10 @@ See [configs/devsync.example.yaml](../configs/devsync.example.yaml) for the comp
 - **两个运行同时进行。** 每一段只有在进度行仍停在本次运行读到的位置时才会提交。第二个拷同一张表的 `devsync` 会报 "the copy progress was changed by another devsync run" 并停止，不会留下多余的行。
 - **被杀掉的运行留下的会话。** 每个 devsync 会话都要求服务器做 TCP keepalive（`tcp_keepalives_idle = 60`、`tcp_keepalives_interval = 10`）。gophant 被杀、电脑休眠或断网后，服务器会在约三分钟内结束这个孤立会话，释放它的锁和源库快照，而不是等到操作系统默认的两小时。在此之前启动的新运行会等待这些锁释放。
 - `devsync.chunk_mb: 0` 表示新表重新整表一个事务拷贝（表内不能续传）；已经在进行中的拷贝则一次拷完剩下的部分。
+
+### 进度日志（从 v0.1.9 起）
+
+表结构导出以及 pre-data、post-data 导入每分钟记录一行：已完成多少、正在做什么，以及 `pg_restore` 的会话在目标库上正在做什么（在建索引及进度，或在等锁）。见 [snapshot.md](snapshot.md) 中"表结构导出与导入的进度"一节。
 
 ### 与正在运行的 `s1 -> s3` 同步共存
 

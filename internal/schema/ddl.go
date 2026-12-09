@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/shinession/gophant/internal/config"
@@ -72,7 +73,7 @@ func (r *Runner) Dump(ctx context.Context, file string) error {
 		return err
 	}
 	r.logger.Info("dumping the schema of s1", "tool", r.cfg.Tools.PgDumpBin)
-	return r.run(ctx, r.cfg.Tools.PgDumpBin, args, env)
+	return r.run(ctx, r.cfg.Tools.PgDumpBin, args, env, step{name: "schema dump"})
 }
 
 // RestorePreData creates the tables, types, functions and sequences on s3 in one transaction, so a
@@ -101,7 +102,7 @@ func (r *Runner) RestorePreData(ctx context.Context, file string, existingSchema
 	}
 	args = append([]string{"--use-list=" + list}, args...)
 	r.logger.Info("importing pre-data on s3", "tool", r.cfg.Tools.PgRestoreBin)
-	return r.run(ctx, r.cfg.Tools.PgRestoreBin, args, env)
+	return r.run(ctx, r.cfg.Tools.PgRestoreBin, args, env, r.restoreStep("pre-data import", false, nil, nil))
 }
 
 // RestorePreDataMissing restores only the pre-data entries from file that do not already exist in
@@ -130,7 +131,7 @@ func (r *Runner) RestorePreDataMissing(ctx context.Context, file string, existin
 	}
 	args = append([]string{"--use-list=" + list}, args...)
 	r.logger.Info("importing missing pre-data objects on target", "tool", r.cfg.Tools.PgRestoreBin, "restore", kept, "skipped", len(skipped))
-	if err := r.run(ctx, r.cfg.Tools.PgRestoreBin, args, env); err != nil {
+	if err := r.run(ctx, r.cfg.Tools.PgRestoreBin, args, env, r.restoreStep("pre-data import", false, nil, nil)); err != nil {
 		return 0, err
 	}
 	return kept, nil
@@ -147,11 +148,14 @@ func (r *Runner) RestorePostData(ctx context.Context, file string, jobs int, exi
 	if err != nil {
 		return err
 	}
+	// The dump ids of the entries that will be restored, for the progress log.
+	var items map[int]bool
 	if existing != nil {
 		var kept int
 		list, skipped, cleanup, err := r.restoreList(ctx, file, func(toc string) (string, []string) {
 			filtered, sk := filterPostData(toc, existing)
 			kept = countActivePostData(filtered)
+			items = postDataItems(filtered)
 			return filtered, sk
 		})
 		if err != nil {
@@ -166,9 +170,21 @@ func (r *Runner) RestorePostData(ctx context.Context, file string, jobs int, exi
 			return nil
 		}
 		args = append([]string{"--use-list=" + list}, args...)
+	} else {
+		toc, err := r.listTOC(ctx, file)
+		if err != nil {
+			return err
+		}
+		items = postDataItems(toc)
 	}
-	r.logger.Info("importing post-data on s3", "tool", r.cfg.Tools.PgRestoreBin, "jobs", jobs, "skip_existing", existing != nil)
-	return r.run(ctx, r.cfg.Tools.PgRestoreBin, args, env)
+	r.logger.Info("importing post-data on s3", "tool", r.cfg.Tools.PgRestoreBin, "jobs", jobs, "skip_existing", existing != nil, "items", len(items))
+	return r.run(ctx, r.cfg.Tools.PgRestoreBin, args, env, r.restoreStep("post-data import", jobs > 1, items, isPostDataDesc))
+}
+
+// restoreStep describes a run of pg_restore for the progress log.
+func (r *Runner) restoreStep(name string, parallel bool, items map[int]bool, counts func(string) bool) step {
+	appName, _ := r.restoreSessionName()
+	return step{name: name, parallel: parallel, items: items, total: len(items), counts: counts, appName: appName}
 }
 
 // ExistingPreData are the pre-data objects that a database already has.
@@ -351,13 +367,11 @@ func TempFile() (path string, cleanup func(), err error) {
 	return filepath.Join(dir, "schema.dump"), func() { _ = os.RemoveAll(dir) }, nil
 }
 
-// restoreList writes the table of contents of the archive to a temporary file after transform
-// commented out the entries that must not be restored. It returns the file, the entries that were
-// removed (as reported by transform) and a cleanup function.
-func (r *Runner) restoreList(ctx context.Context, archive string, transform func(toc string) (string, []string)) (file string, skipped []string, cleanup func(), err error) {
+// listTOC returns the table of contents of an archive (pg_restore --list).
+func (r *Runner) listTOC(ctx context.Context, archive string) (string, error) {
 	env, err := r.targetEnv()
 	if err != nil {
-		return "", nil, nil, err
+		return "", err
 	}
 	var toc, stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, r.cfg.Tools.PgRestoreBin, "--list", archive)
@@ -365,9 +379,20 @@ func (r *Runner) restoreList(ctx context.Context, archive string, transform func
 	cmd.Stdout = &toc
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return "", nil, nil, fmt.Errorf("%s --list failed: %w\n%s", filepath.Base(r.cfg.Tools.PgRestoreBin), err, tail(stderr.String(), maxToolOutput))
+		return "", fmt.Errorf("%s --list failed: %w\n%s", filepath.Base(r.cfg.Tools.PgRestoreBin), err, tail(stderr.String(), maxToolOutput))
 	}
-	filtered, skipped := transform(toc.String())
+	return toc.String(), nil
+}
+
+// restoreList writes the table of contents of the archive to a temporary file after transform
+// commented out the entries that must not be restored. It returns the file, the entries that were
+// removed (as reported by transform) and a cleanup function.
+func (r *Runner) restoreList(ctx context.Context, archive string, transform func(toc string) (string, []string)) (file string, skipped []string, cleanup func(), err error) {
+	toc, err := r.listTOC(ctx, archive)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	filtered, skipped := transform(toc)
 
 	f, err := os.CreateTemp("", "gophant-restore-list-*.txt")
 	if err != nil {
@@ -735,6 +760,8 @@ func (r *Runner) restoreArgs(file string, section Section, jobs int) (args, env 
 	args = []string{
 		"--section=" + string(section),
 		"--exit-on-error",
+		// One line per item: the progress log follows it (progress.go).
+		"--verbose",
 	}
 	if r.opts.NoOwner {
 		args = append(args, "--no-owner")
@@ -750,7 +777,11 @@ func (r *Runner) restoreArgs(file string, section Section, jobs int) (args, env 
 		args = append(args, "--jobs="+strconv.Itoa(jobs))
 	}
 	args = append(args, file)
-	return args, passwordEnv(password), nil
+	// The progress log reads the messages of pg_restore, so they must not be translated; and it finds
+	// the sessions of pg_restore on the target by their application_name.
+	env = append(passwordEnv(password), "LC_MESSAGES=C")
+	_, appEnv := r.restoreSessionName()
+	return args, append(env, appEnv...), nil
 }
 
 func passwordEnv(password string) []string {
@@ -762,18 +793,31 @@ func passwordEnv(password string) []string {
 
 // run executes a tool and returns its tail of output in the error when it fails. The password is
 // passed through the environment so it is never part of the command line or of an error message.
-func (r *Runner) run(ctx context.Context, bin string, args, env []string) error {
+func (r *Runner) run(ctx context.Context, bin string, args, env []string, st step) error {
+	t := newTracker(st, r.logger, time.Now)
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Env = append(os.Environ(), env...)
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("%s failed: %w\n%s", filepath.Base(bin), err, tail(out.String(), maxToolOutput))
+	// The same writer for both: exec then writes from one goroutine only, in order.
+	w := &lineWriter{fn: t.line}
+	cmd.Stdout = w
+	cmd.Stderr = w
+	stop := r.watch(ctx, t)
+	err := cmd.Run()
+	stop()
+	w.Flush()
+	if err != nil {
+		return fmt.Errorf("%s failed: %w\n%s", filepath.Base(bin), err, tail(t.output(), maxToolOutput))
 	}
-	if out.Len() > 0 {
-		r.logger.Debug("tool output", "tool", filepath.Base(bin), "output", tail(out.String(), maxToolOutput))
+	t.end()
+	if out := t.output(); out != "" {
+		r.logger.Debug("tool output", "tool", filepath.Base(bin), "output", tail(out, maxToolOutput))
 	}
+	done, elapsed := t.counts()
+	attrs := []any{"duration", roundDuration(elapsed)}
+	if st.items != nil || st.counts != nil || done > 0 {
+		attrs = append(attrs, "items", done)
+	}
+	r.logger.Info(st.name+" finished", attrs...)
 	return nil
 }
 

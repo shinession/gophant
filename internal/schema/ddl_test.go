@@ -62,7 +62,7 @@ func TestRestoreArgsPreData(t *testing.T) {
 		t.Fatal(err)
 	}
 	joined := strings.Join(args, " ")
-	for _, want := range []string{"--section=pre-data", "--exit-on-error", "--single-transaction", "--dbname=host=s3 port=5432 user=postgres dbname=appdb"} {
+	for _, want := range []string{"--section=pre-data", "--exit-on-error", "--verbose", "--single-transaction", "--dbname=host=s3 port=5432 user=postgres dbname=appdb"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("pre-data arguments miss %q:\n%s", want, joined)
 		}
@@ -70,7 +70,10 @@ func TestRestoreArgsPreData(t *testing.T) {
 	if strings.Contains(joined, "--jobs") || strings.Contains(joined, "--clean") {
 		t.Errorf("pre-data must be serial and not clean: %s", joined)
 	}
-	if strings.Contains(joined, "dstsecret") || len(env) != 1 || env[0] != "PGPASSWORD=dstsecret" {
+	// The password goes to the environment only; the messages stay untranslated for the progress log
+	// and the sessions get a known application_name.
+	wantEnv := []string{"PGPASSWORD=dstsecret", "LC_MESSAGES=C", "PGAPPNAME=" + restoreAppName}
+	if strings.Contains(joined, "dstsecret") || strings.Join(env, " ") != strings.Join(wantEnv, " ") {
 		t.Errorf("password handling wrong: args=%s env=%v", joined, env)
 	}
 	if args[len(args)-1] != "/tmp/x/schema.dump" {
@@ -249,8 +252,8 @@ func TestRunnerOptionsDumpAndRestoreArgs(t *testing.T) {
 			t.Errorf("restoreArgs missing %q: %s", want, rj)
 		}
 	}
-	if strings.Contains(rj, "dstsecret") || len(renv) != 1 || renv[0] != "PGPASSWORD=dstsecret" {
-		t.Errorf("target password leak or missing PGPASSWORD")
+	if strings.Contains(rj, "dstsecret") || len(renv) != 3 || renv[0] != "PGPASSWORD=dstsecret" {
+		t.Errorf("target password leak or missing PGPASSWORD: %v", renv)
 	}
 
 	// IncludeTables switches pg_dump to --table=... only.
